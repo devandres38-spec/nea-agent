@@ -957,7 +957,7 @@ CORRIGE_SILENCIO = (
 )
 # Lo que el lead recibe cuando Nea no logra contestarle: corto, sin prometer
 # nada que no pueda cumplir, y sin datos del negocio que podrían ser falsos.
-ACUSE_TRASPASO = "Dame un momento: una persona de nuestro equipo te atiende en breve."
+ACUSE_TRASPASO = "Un momento por favor: una persona de nuestro equipo continuará la atención en breve."
 
 
 def _lo_que_vio(messages: list[dict[str, Any]]) -> str:

@@ -25,12 +25,13 @@ PALABRAS_DE_CIERRE = frozenset({
     "bye", "adios", "chao", "chau", "hasta", "luego", "pronto", "manana", "nos",
     "vemos", "buenas", "noches", "tardes", "feliz", "dia", "noche", "bonito",
     "si", "a", "ti", "usted", "te", "lo", "agradezco",
+    "con", "gusto", "mucho", "hagale", "una", "breve", "chevere", "bendiciones",
     "jaja", "jajaja", "jajajaja", "jeje", "jejeje", "jiji", "lol",
     "ah", "aja", "m", "mm", "hmm", "eh", "pues",
 })
 # Por sí solas no cierran («sí» contesta algo; «de» no dice nada): solo valen
 # acompañadas de una palabra de cierre de verdad.
-SOLO_ACOMPANADAS = frozenset({"de", "a", "ti", "usted", "te", "lo", "nos", "hasta", "si"})
+SOLO_ACOMPANADAS = frozenset({"de", "a", "ti", "usted", "te", "lo", "nos", "hasta", "si", "con", "mucho", "una"})
 
 MAX_CARACTERES = 40
 MAX_PALABRAS = 5

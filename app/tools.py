@@ -817,7 +817,7 @@ def _cobertura(query: dict[str, Any] | None) -> dict[str, Any]:
     """
     base = (
         "Ofrécele máximo 3, con su etiqueta tal cual (día incluido), los que "
-        "embonen con lo que pidió. Esta lista es un REPARTO, no toda la agenda: "
+        "mejor se ajusten a lo que pidió. Esta lista es un REPARTO, no toda la agenda: "
         "si pide un día u hora que no ves aquí, llama propose_slots con "
         "fecha=AAAA-MM-DD ANTES de contestarle. Nunca digas que un día u hora "
         "no tiene agenda sin haber consultado ese día."
@@ -1444,6 +1444,19 @@ class ToolRuntime:
         if not data:
             return text
         label = data.get("label") or "el horario acordado"
+        usa_usted = (
+            getattr(self._tz, "key", None) == "America/Bogota"
+            or ("usted" in (self._profile.tone or "").lower())
+        )
+        if usa_usted:
+            parts = [f"Listo, su cita quedó confirmada para {label}."]
+            if data.get("meeting_url"):
+                parts.append(f"Enlace de la reunión: {data['meeting_url']}")
+            elif data.get("link_pending"):
+                parts.append("El enlace de la videollamada llegará por aquí en un momento.")
+            if data.get("reminder_consent"):
+                parts.append("También quedaron activados los recordatorios autorizados.")
+            return "\n\n".join(parts)
         parts = [f"Listo, tu cita quedó confirmada para {label}."]
         if data.get("meeting_url"):
             parts.append(f"Enlace de la reunión: {data['meeting_url']}")

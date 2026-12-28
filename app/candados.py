@@ -50,20 +50,20 @@ _PROMESA = tuple(
     for p in (
         # «le pido / le aviso / le paso / se lo comento al equipo»
         rf"\b(?:le|les|se l[oa]s?|se los|ya le|ya les)\s+(?:pido|pedi|aviso|avise|paso|pase|comento|comente|mando|digo|dije|confirmo)\b[^.!?]{{0,40}}\b(?:al|a la|a mi|a nuestro|con el|con la)\s+{_EQUIPO}",
-        # «te paso con el equipo / con una persona», «déjame pasarte con…»
-        rf"\b(?:te|lo|la)\s+(?:paso|comunico|canalizo|transfiero|conecto)\s+con\s+(?:el |la |un |una |mi |nuestro |nuestra )?{_EQUIPO}",
-        rf"\bdejame\s+pasarte\s+con\b",
+        # «te paso con el equipo / con una persona», «déjame pasarte / déjeme pasarlo con…»
+        rf"\b(?:te|le|lo|la)\s+(?:paso|comunico|canalizo|transfiero|conecto)\s+con\s+(?:el |la |un |una |mi |nuestro |nuestra )?{_EQUIPO}",
+        rf"\b(?:dejame\s+pasarte|dejeme\s+pasar(?:lo|la|le)|dejeme\s+comunicar(?:lo|la|le))\s+con\b",
         # «se los paso al equipo», «se las confirmo al equipo»
-        rf"\b(?:se|te)\s+l[oa]s?\s+(?:paso|confirmo|mando)\s+al\s+{_EQUIPO}",
-        # «en un momento te escriben», «te escriben por aquí»
-        r"\b(?:en un momento|en breve|enseguida|ahorita|en unos minutos|al rato)\s+te\s+(?:escribe|escriben|contacta|contactan|atiende|atienden|responde|responden|llama|llaman)\b",
-        r"\bte\s+(?:escribe|escriben|contacta|contactan|responde|responden)\s+por\s+(?:aqui|este chat|aca|whatsapp)\b",
+        rf"\b(?:se|te|le)\s+l[oa]s?\s+(?:paso|confirmo|mando)\s+al\s+{_EQUIPO}",
+        # «en un momento te/le escriben», «te/le escriben por aquí»
+        r"\b(?:en un momento|en breve|enseguida|ahorita|en unos minutos|al rato)\s+(?:te|le)\s+(?:escribe|escriben|contacta|contactan|atiende|atienden|responde|responden|llama|llaman)\b",
+        r"\b(?:te|le)\s+(?:escribe|escriben|contacta|contactan|responde|responden)\s+por\s+(?:aqui|este chat|aca|whatsapp)\b",
     )
 )
 # Una oferta o una condición no es una promesa: «¿quieres que te pase con el
 # equipo?», «si prefieres depósito, te paso con el equipo».
 _NO_ES_PROMESA = re.compile(
-    r"^(?:y\s+|pero\s+)?(?:si\b|cuando\b|en cuanto\b|quieres que|te gustaria|prefieres|puedo\b|podria|te late)"
+    r"^(?:y\s+|pero\s+)?(?:si\b|cuando\b|en cuanto\b|quieres que|quiere que|desea que|te gustaria|le gustaria|le parece|prefieres|prefiere|puedo\b|podria|te late)"
 )
 
 
@@ -85,7 +85,7 @@ _AGENDADO = tuple(
     re.compile(p)
     for p in (
         r"\b(?:tu|la|su)\s+(?:cita|reservacion|reserva|sesion|llamada)\s+(?:ya\s+)?(?:quedo|esta|queda)\s+(?:agendad|confirmad|apartad|reservad|registrad)[ao]",
-        r"\bya\s+(?:te\s+|la\s+|lo\s+)?(?:agende|reserve|aparte|registre)\b",
+        r"\bya\s+(?:te\s+|le\s+|la\s+|lo\s+)?(?:agende|reserve|aparte|registre)\b",
         r"\bquedo\s+(?:agendad|confirmad|reservad)[ao]\s+(?:tu|la|para)\b",
     )
 )
@@ -105,18 +105,18 @@ _ARCHIVO = r"(?:folleto|pdf|documento|archivo|itinerario|brochure|ficha tecnica|
 _ENVIO = tuple(
     re.compile(p)
     for p in (
-        # «te mandé / te acabo de enviar / te compartí el folleto»
-        rf"\bte\s+(?:acabo\s+de\s+)?(?:mande|envie|comparti|adjunte|pase|reenvie|mandar|enviar|compartir|mando|envio|comparto|adjunto|reenvio)\b[^.!?]{{0,40}}\b{_ARCHIVO}",
-        # «ahí te va el folleto», «aquí te dejo el PDF»
-        rf"\b(?:ahi|aqui|alli|aca)\s+(?:te\s+)?(?:va|van|mando|envio|dejo|comparto)\b[^.!?]{{0,40}}\b{_ARCHIVO}",
-        # «te lo mandé», «te la acabo de enviar» (el folleto ya nombrado)
-        r"\bte\s+(?:lo|la|los|las)\s+(?:acabo\s+de\s+)?(?:mande|envie|reenvie|comparti|mandar|enviar)\b",
+        # «te/le mandé / acabo de enviar / compartí el folleto»
+        rf"\b(?:te|le)\s+(?:acabo\s+de\s+)?(?:mande|envie|comparti|adjunte|pase|reenvie|mandar|enviar|compartir|mando|envio|comparto|adjunto|reenvio)\b[^.!?]{{0,40}}\b{_ARCHIVO}",
+        # «ahí te/le va el folleto», «aquí te/le dejo el PDF»
+        rf"\b(?:ahi|aqui|alli|aca)\s+(?:(?:te|le)\s+)?(?:va|van|mando|envio|dejo|comparto)\b[^.!?]{{0,40}}\b{_ARCHIVO}",
+        # «te/se lo mandé», «te/se la acabo de enviar» (el folleto ya nombrado)
+        r"\b(?:te|se)\s+(?:lo|la|los|las)\s+(?:acabo\s+de\s+)?(?:mande|envie|reenvie|comparti|mandar|enviar)\b",
     )
 )
 # Hablar de un envío que YA ocurrió en la conversación no es afirmar uno
 # nuevo: «el folleto que te mandé cubre diciembre», «lo tienes arriba».
 _ENVIO_PREVIO = re.compile(
-    r"\bque\s+te\s+(?:mande|envie|comparti|pase|reenvie)\b|\b(?:arriba|antes|ayer|hace rato|mas arriba)\b|\bya\s+(?:lo|la)\s+tienes\b"
+    r"\bque\s+(?:te|le)\s+(?:mande|envie|comparti|pase|reenvie)\b|\b(?:arriba|antes|ayer|hace rato|mas arriba)\b|\bya\s+(?:lo|la)\s+(?:tienes|tiene)\b"
 )
 
 
@@ -156,25 +156,25 @@ def afirma_documento_enviado(texto: str | None, solo_archivos: bool = False) -> 
 # «Los datos de tu cita» no es esto.
 _DATOS = (
     r"(?:datos(?!\s+de\s+(?:tu|su|la)\s+(?:cita|reserva|sesion))"
-    r"|(?:numero\s+de\s+)?cuenta|clabe|cbu|alias|tarjeta para (?:depositar|pagar)"
-    r"|info(?:rmacion)?\s+(?:de|para)\s+(?:pago|pagar|transferir|depositar|la transferencia|el deposito)"
-    r"|respuesta)"
+    r"|(?:numero\s+de\s+)?cuenta|clabe|cbu|alias|nequi|daviplata|pse|bre-?b|llave|bancolombia|efecty|qr|link\s+de\s+pago|tarjeta para (?:depositar|pagar|consignar)"
+    r"|info(?:rmacion)?\s+(?:de|para)\s+(?:pago|pagar|transferir|depositar|consignar|la transferencia|el deposito|la consignacion)"
+    r"|consignacion|respuesta)"
 )
 _ENVIO_DE_DATOS = tuple(
     re.compile(p)
     for p in (
-        # «te mandé los datos», «te compartí la cuenta», «te acabo de enviar la CLABE»
-        rf"\bte\s+(?:acabo\s+de\s+)?(?:mande|envie|comparti|pase|reenvie|mandar|enviar|compartir|pasar|mando|envio|comparto|paso|reenvio)\b"
+        # «te/le mandé los datos», «te/le compartí la cuenta», «te/le acabo de enviar el Nequi»
+        rf"\b(?:te|le)\s+(?:acabo\s+de\s+)?(?:mande|envie|comparti|pase|reenvie|mandar|enviar|compartir|pasar|mando|envio|comparto|paso|reenvio)\b"
         # «te paso con el equipo / a una persona que te dé la cuenta» es un traspaso
         r"(?!\s+(?:con|al|a\s+(?:una|un|alguien|el|la|nuestr[oa]))\b)"
         rf"[^.!?]{{0,40}}\b{_DATOS}",
-        # «ahí te van los datos de la cuenta», «aquí tienes la cuenta»
-        rf"\b(?:ahi|aqui|alli|aca)\s+(?:te\s+)?(?:va|van|mando|envio|dejo|comparto|paso|tienes)\b[^.!?]{{0,40}}\b{_DATOS}",
+        # «ahí te/le van los datos de la cuenta», «aquí tienes/tiene la cuenta»
+        rf"\b(?:ahi|aqui|alli|aca)\s+(?:(?:te|le)\s+)?(?:va|van|mando|envio|dejo|comparto|paso|tienes|tiene)\b[^.!?]{{0,40}}\b{_DATOS}",
     )
 )
-# «te los mandé», «te la acabo de enviar» (los datos ya nombrados)
+# «te/se los mandé», «te/se la acabo de enviar» (los datos ya nombrados)
 _ENVIO_GENERICO = re.compile(
-    r"\bte\s+(?:lo|la|los|las)\s+(?:acabo\s+de\s+)?(?:mande|envie|reenvie|comparti|mandar|enviar)\b"
+    r"\b(?:te|se)\s+(?:lo|la|los|las)\s+(?:acabo\s+de\s+)?(?:mande|envie|reenvie|comparti|mandar|enviar)\b"
 )
 
 
