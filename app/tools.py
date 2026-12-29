@@ -734,6 +734,237 @@ def con_catalogo(
     return schemas + extras
 
 
+# Cotizaciones Fase 2 — 2 herramientas atómicas (techo estricto < 20 tools):
+# `crear_cotizacion` (creación/reemplazo oficial) y `gestionar_cotizacion`
+# (`buscar` cotizaciones antiguas bajo demanda y `enviar_pdf` en canales con documentos).
+MAX_COTIZACIONES_POR_TURNO = 2
+MAX_COTIZACION_BUSQUEDAS_POR_TURNO = 3
+MAX_COTIZACION_PDFS_POR_TURNO = 2
+MAX_COTIZACION_ITEMS = 20
+MAX_COTIZACION_CANTIDAD = 100
+_COTIZACION_ESTADOS = frozenset(
+    {"all", "issued", "sent", "accepted", "rejected", "expired", "cancelled"}
+)
+
+
+def cotizaciones_del_contexto(context: Any) -> dict[str, Any] | None:
+    """Extrae y sanitiza `context.quotes` enviado por `/api/brains/context`.
+
+    Devuelve `None` si no está presente o no es válido: cero impacto en tenants
+    sin catálogo publicado o con `aiQuotesEnabled = false`.
+    """
+    raw = context.get("quotes") if isinstance(context, dict) else None
+    if not isinstance(raw, dict):
+        return None
+    currency = _una_linea(raw.get("currency"), 8).upper()
+    if not currency:
+        return None
+    raw_days = raw.get("defaultValidityDays")
+    validity_days = (
+        int(raw_days)
+        if isinstance(raw_days, int) and not isinstance(raw_days, bool) and 1 <= raw_days <= 365
+        else 15
+    )
+    supports_documents = raw.get("supportsDocuments") is True
+    raw_recent = raw.get("recent")
+    recent: list[dict[str, Any]] = []
+    if isinstance(raw_recent, list):
+        for q in raw_recent[:5]:
+            if not isinstance(q, dict):
+                continue
+            qid = _una_linea(q.get("id"), 64)
+            number = _una_linea(q.get("number"), 32)
+            eff_status = _una_linea(q.get("effectiveStatus") or q.get("status"), 24)
+            if not qid or not number or eff_status == "draft":
+                continue
+            pub_url = q.get("publicUrl")
+            clean_url = (
+                pub_url.strip()
+                if isinstance(pub_url, str)
+                and (pub_url.strip().startswith("http://") or pub_url.strip().startswith("https://"))
+                and not any(ch.isspace() for ch in pub_url.strip())
+                else None
+            )
+            items_clean: list[dict[str, Any]] = []
+            raw_items = q.get("items")
+            if isinstance(raw_items, list):
+                for it in raw_items[:10]:
+                    if not isinstance(it, dict):
+                        continue
+                    iname = _una_linea(it.get("name"), 120)
+                    iqty = it.get("quantity")
+                    if not iname or isinstance(iqty, bool) or not isinstance(iqty, int) or iqty < 1:
+                        continue
+                    items_clean.append(
+                        {
+                            "itemId": _una_linea(it.get("itemId"), 64) or None,
+                            "name": iname,
+                            "quantity": iqty,
+                            "lineTotalFormatted": _una_linea(it.get("lineTotalFormatted"), 40),
+                        }
+                    )
+            recent.append(
+                {
+                    "id": qid,
+                    "number": number,
+                    "status": _una_linea(q.get("status"), 24) or eff_status,
+                    "effectiveStatus": eff_status,
+                    "title": _una_linea(q.get("title"), 120) or None,
+                    "totalFormatted": _una_linea(q.get("totalFormatted"), 40),
+                    "validUntil": _una_linea(q.get("validUntil"), 32) or None,
+                    "publicUrl": clean_url,
+                    "respondedAt": _una_linea(q.get("respondedAt"), 40) or None,
+                    "clientResponseNote": _una_linea(q.get("clientResponseNote"), 200) or None,
+                    "items": items_clean,
+                }
+            )
+    raw_total = raw.get("totalCount")
+    total_count = (
+        int(raw_total)
+        if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= len(recent)
+        else len(recent)
+    )
+    return {
+        "currency": currency,
+        "defaultValidityDays": validity_days,
+        "supportsDocuments": supports_documents,
+        "totalCount": total_count,
+        "recent": recent,
+    }
+
+
+def schema_crear_cotizacion(cotizaciones: dict[str, Any]) -> dict[str, Any]:
+    currency = cotizaciones.get("currency", "COP")
+    days = cotizaciones.get("defaultValidityDays", 15)
+    return {
+        "type": "function",
+        "function": {
+            "name": "crear_cotizacion",
+            "description": (
+                f"Crea y emite una cotización oficial en {currency} (vigencia {days} días) "
+                "usando exclusivamente productos y servicios visibles con precio fijo del catálogo. "
+                "El CRM calcula todos los importes y genera el enlace privado de revisión/aceptación. "
+                "Úsala solo cuando el cliente pida formalmente una cotización (no para consultas simples de precio). "
+                "Si el cliente pide modificar una cotización vigente, pasa `reemplazar_quote_id`: "
+                "la versión anterior seguirá vigente hasta confirmarse la entrega de la nueva."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_COTIZACION_ITEMS,
+                        "description": "Productos o servicios oficiales del catálogo con sus cantidades.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "item_id": {
+                                    "type": "string",
+                                    "description": "ID exacto del catálogo (citm_...) obtenido de buscar_catalogo.",
+                                },
+                                "cantidad": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": MAX_COTIZACION_CANTIDAD,
+                                    "description": "Cantidad entera solicitada (1..100).",
+                                },
+                            },
+                            "required": ["item_id", "cantidad"],
+                        },
+                    },
+                    "titulo": {
+                        "type": "string",
+                        "description": "Asunto breve opcional (máx. 120 caracteres).",
+                    },
+                    "observaciones": {
+                        "type": "string",
+                        "description": "Notas informativas opcionales del pedido (nunca descuentos ni precios).",
+                    },
+                    "reemplazar_quote_id": {
+                        "type": "string",
+                        "description": (
+                            "Opcional: ID (qt_...) de una cotización vigente (issued/sent) "
+                            "que esta nueva versión sustituirá una vez confirmada su entrega."
+                        ),
+                    },
+                },
+                "required": ["items"],
+            },
+        },
+    }
+
+
+def schema_gestionar_cotizacion(cotizaciones: dict[str, Any]) -> dict[str, Any]:
+    supports_docs = cotizaciones.get("supportsDocuments") is True
+    acciones = ["buscar", "enviar_pdf"] if supports_docs else ["buscar"]
+    desc = (
+        "Consulta cotizaciones anteriores del cliente (accion='buscar', útil para cotizaciones "
+        "antiguas fuera de las últimas 5 o por número/estado) "
+        + (
+            "o genera y entrega el PDF de una cotización vigente por este canal "
+            "(accion='enviar_pdf', requiere quote_id). Confirma el PDF únicamente si devuelve ok=true."
+            if supports_docs
+            else "(en este canal no hay documentos PDF; comparte el enlace web oficial en tu respuesta)."
+        )
+    )
+    props: dict[str, Any] = {
+        "accion": {
+            "type": "string",
+            "enum": acciones,
+            "description": "Operación a ejecutar sobre cotizaciones existentes.",
+        },
+        "q": {
+            "type": "string",
+            "description": "Para accion='buscar': número (ej. COT-0001), asunto o producto.",
+        },
+        "estado": {
+            "type": "string",
+            "enum": sorted(_COTIZACION_ESTADOS),
+            "description": "Para accion='buscar': filtro opcional de estado.",
+        },
+        "limite": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 15,
+            "description": "Para accion='buscar': máximo de resultados (defecto 5).",
+        },
+    }
+    if supports_docs:
+        props["quote_id"] = {
+            "type": "string",
+            "description": "Para accion='enviar_pdf': ID (qt_...) de la cotización vigente.",
+        }
+        props["reenviar"] = {
+            "type": "boolean",
+            "description": "Para accion='enviar_pdf': true solo si el cliente pide explícitamente reenvío.",
+        }
+    return {
+        "type": "function",
+        "function": {
+            "name": "gestionar_cotizacion",
+            "description": desc,
+            "parameters": {
+                "type": "object",
+                "properties": props,
+                "required": ["accion"],
+            },
+        },
+    }
+
+
+def con_cotizaciones(
+    schemas: list[dict[str, Any]], cotizaciones: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    """Añade las 2 herramientas atómicas de cotizaciones (techo Nivel 2A < 20)."""
+    if not cotizaciones:
+        return schemas
+    return schemas + [
+        schema_crear_cotizacion(cotizaciones),
+        schema_gestionar_cotizacion(cotizaciones),
+    ]
+
+
 # vocerocrm-cloud 308 — Campos de ficha que define cada negocio. El CRM los
 # manda en `fichaFields` del contexto (`[{key, label, hint}]`, hasta 12) y Nea
 # los guarda con el `update_ficha` de siempre, con `key` como nombre del
@@ -1122,8 +1353,15 @@ class ToolRuntime:
         respuestas: list[dict[str, Any]] | None = None,
         campos_ficha: list[dict[str, str]] | None = None,
         catalogo: dict[str, Any] | None = None,
+        cotizaciones: dict[str, Any] | None = None,
     ) -> None:
         self._ctx = ctx
+        # Cotizaciones Fase 2 — seguimiento verificado por recurso (creación vs PDF)
+        self.cotizaciones: dict[str, Any] | None = cotizaciones
+        self.cotizaciones_creadas: list[str] = []
+        self.cotizaciones_enlaces_creados: list[tuple[str, str]] = []
+        self.cotizaciones_pdfs_enviados: list[str] = []
+        self._cotizaciones_busquedas = 0
         # Catálogo Fase 2 — seguimiento independiente por recurso confirmado 2xx
         # (fichas con imagen vs documentos PDF).
         self.catalogo: dict[str, Any] | None = catalogo
@@ -1213,6 +1451,10 @@ class ToolRuntime:
                 and self.catalogo.get("supportsDocuments")
             ):
                 return await self._enviar_catalogo_pdf(args)
+            if name == "crear_cotizacion" and self.cotizaciones:
+                return await self._crear_cotizacion(args)
+            if name == "gestionar_cotizacion" and self.cotizaciones:
+                return await self._gestionar_cotizacion(args)
             logger.warning("tools: herramienta desconocida %r", name)
             return {"ok": False, "error": f"herramienta desconocida: {name}"}
         except CrmError as exc:
@@ -1704,14 +1946,17 @@ class ToolRuntime:
                 parts.append("El enlace de la videollamada llegará por aquí en un momento.")
             if data.get("reminder_consent"):
                 parts.append("También quedaron activados los recordatorios autorizados.")
-            return "\n\n".join(parts)
-        parts = [f"Listo, tu cita quedó confirmada para {label}."]
-        if data.get("meeting_url"):
-            parts.append(f"Enlace de la reunión: {data['meeting_url']}")
-        elif data.get("link_pending"):
-            parts.append("El enlace de la videollamada te llegará por aquí en un momento.")
-        if data.get("reminder_consent"):
-            parts.append("También quedaron activados los recordatorios que autorizaste.")
+        else:
+            parts = [f"Listo, tu cita quedó confirmada para {label}."]
+            if data.get("meeting_url"):
+                parts.append(f"Enlace de la reunión: {data['meeting_url']}")
+            elif data.get("link_pending"):
+                parts.append("El enlace de la videollamada te llegará por aquí en un momento.")
+            if data.get("reminder_consent"):
+                parts.append("También quedaron activados los recordatorios que autorizaste.")
+        # Preserva enlaces oficiales de cotizaciones creadas en el mismo turno
+        for num, url in self.cotizaciones_enlaces_creados:
+            parts.append(f"Cotización {num}: {url}")
         return "\n\n".join(parts)
 
     async def _mover_en_vez_de_reservar(
@@ -2359,6 +2604,292 @@ class ToolRuntime:
             "filename": res.get("filename"),
             "itemCount": res.get("itemCount"),
             "nota": "el catálogo PDF ya salió; preséntalo en una frase breve y natural",
+        }
+
+    async def _crear_cotizacion(self, args: dict[str, Any]) -> dict[str, Any]:
+        if len(self.cotizaciones_creadas) >= MAX_COTIZACIONES_POR_TURNO:
+            return {
+                "ok": False,
+                "error": "limite_de_cotizaciones",
+                "detalle": (
+                    "ya alcanzaste el límite de cotizaciones en este turno; "
+                    "no crees otra ni digas que generaste una adicional"
+                ),
+            }
+        raw_items = args.get("items")
+        if not isinstance(raw_items, list) or not raw_items or len(raw_items) > MAX_COTIZACION_ITEMS:
+            return {
+                "ok": False,
+                "error": "items_invalidos",
+                "detalle": f"envía entre 1 y {MAX_COTIZACION_ITEMS} ítems del catálogo con item_id y cantidad entera",
+            }
+        parsed_items: list[dict[str, Any]] = []
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                return {"ok": False, "error": "items_invalidos", "detalle": "cada ítem debe ser un objeto"}
+            item_id = _una_linea(entry.get("item_id"), 64)
+            qty = entry.get("cantidad")
+            if (
+                not item_id
+                or not isinstance(qty, int)
+                or isinstance(qty, bool)
+                or qty < 1
+                or qty > MAX_COTIZACION_CANTIDAD
+            ):
+                return {
+                    "ok": False,
+                    "error": "items_invalidos",
+                    "detalle": (
+                        f"cada ítem requiere item_id del catálogo y cantidad entera entre 1 y {MAX_COTIZACION_CANTIDAD}"
+                    ),
+                }
+            parsed_items.append({"itemId": item_id, "quantity": qty})
+
+        titulo = _una_linea(args.get("titulo"), 120) or None
+        observaciones = _una_linea(args.get("observaciones"), 400) or None
+        reemplazar_id = _una_linea(args.get("reemplazar_quote_id"), 64) or None
+
+        crear = getattr(self._ctx.crm, "crear_cotizacion", None)
+        if crear is None:
+            return {
+                "ok": False,
+                "error": "no_disponible",
+                "detalle": "la creación de cotizaciones no está disponible en este entorno",
+            }
+
+        try:
+            res = await crear(
+                self._crm_conv_id,
+                items=parsed_items,
+                titulo=titulo,
+                observaciones=observaciones,
+                reemplazar_quote_id=reemplazar_id,
+            )
+        except CrmConflict as exc:
+            if exc.code == "item_without_price":
+                item_name = str(exc.payload.get("itemName") or "ese producto o servicio")
+                return {
+                    "ok": False,
+                    "error": "precio_no_definido",
+                    "item_name": item_name,
+                    "detalle": (
+                        f"«{item_name}» no tiene precio fijo definido. NO inventes monto ni digas que "
+                        "generaste cotización; explica amablemente y ofrece escalar con un asesor (handoff)."
+                    ),
+                }
+            if exc.code == "quote_already_responded":
+                return {
+                    "ok": False,
+                    "error": "cotizacion_ya_respondida",
+                    "detalle": (
+                        "la cotización previa ya fue aceptada o rechazada y no puede reemplazarse. "
+                        "Informa su estado actual y pregunta si desea una cotización nueva aparte o ayuda de un asesor."
+                    ),
+                }
+            logger.warning("crear_cotizacion: rechazado (%s)", exc.code)
+            return {
+                "ok": False,
+                "error": exc.code or "no_creada",
+                "detalle": (
+                    "no se pudo crear la cotización: NO afirmes que quedó emitida ni inventes número o total"
+                ),
+            }
+        except CrmError as exc:
+            logger.warning("crear_cotizacion: error CRM: %s", exc)
+            return {
+                "ok": False,
+                "error": "no_creada",
+                "detalle": (
+                    "no se pudo crear la cotización por error temporal: NO afirmes que quedó emitida"
+                ),
+            }
+
+        quote_data = res.get("quote") if isinstance(res, dict) else None
+        if not isinstance(quote_data, dict) or not quote_data.get("id"):
+            return {
+                "ok": False,
+                "error": "respuesta_invalida",
+                "detalle": "el CRM no devolvió una cotización válida; no confirmes creación",
+            }
+
+        qid = str(quote_data["id"])
+        qnum = str(quote_data.get("number") or qid)
+        qurl = str(quote_data.get("publicUrl") or "")
+        if qid not in self.cotizaciones_creadas:
+            self.cotizaciones_creadas.append(qid)
+        if qurl and (qnum, qurl) not in self.cotizaciones_enlaces_creados:
+            self.cotizaciones_enlaces_creados.append((qnum, qurl))
+
+        supports_docs = bool(self.cotizaciones and self.cotizaciones.get("supportsDocuments"))
+        return {
+            "ok": True,
+            "deduplicated": bool(res.get("deduplicated")),
+            "quote": {
+                "id": qid,
+                "number": qnum,
+                "status": quote_data.get("status"),
+                "totalFormatted": quote_data.get("totalFormatted"),
+                "validUntil": quote_data.get("validUntil"),
+                "publicUrl": qurl or None,
+                "items": quote_data.get("items") or [],
+            },
+            "reemplazo_pendiente_de_entrega": res.get("pendingReplaceQuoteNumber"),
+            "siguiente_paso": (
+                "si el cliente pidió la cotización o PDF, llama ahora a gestionar_cotizacion "
+                "con accion='enviar_pdf' y quote_id='" + qid + "' antes de responder; "
+                "luego comparte el número, total exacto, vigencia y publicUrl"
+                if supports_docs
+                else "este canal no admite PDF; comparte en tu respuesta el número, total exacto, vigencia y publicUrl"
+            ),
+        }
+
+    async def _gestionar_cotizacion(self, args: dict[str, Any]) -> dict[str, Any]:
+        accion = _una_linea(args.get("accion"), 24).lower()
+        if accion == "buscar":
+            return await self._buscar_cotizaciones(args)
+        if accion == "enviar_pdf":
+            return await self._enviar_cotizacion_pdf(args)
+        return {
+            "ok": False,
+            "error": "accion_invalida",
+            "detalle": "usa accion='buscar' o accion='enviar_pdf'",
+        }
+
+    async def _buscar_cotizaciones(self, args: dict[str, Any]) -> dict[str, Any]:
+        if self._cotizaciones_busquedas >= MAX_COTIZACION_BUSQUEDAS_POR_TURNO:
+            return {
+                "ok": False,
+                "error": "limite_de_busquedas",
+                "detalle": "ya consultaste cotizaciones varias veces en este turno; responde con los resultados obtenidos",
+            }
+        listar = getattr(self._ctx.crm, "listar_cotizaciones", None)
+        if listar is None:
+            return {"ok": False, "error": "no_disponible", "detalle": "consulta de cotizaciones no disponible"}
+
+        q = _una_linea(args.get("q"), 80) or None
+        raw_estado = _una_linea(args.get("estado"), 24).lower() or "all"
+        estado = raw_estado if raw_estado in _COTIZACION_ESTADOS else "all"
+        raw_lim = args.get("limite")
+        limite = (
+            max(1, min(15, int(raw_lim)))
+            if isinstance(raw_lim, int) and not isinstance(raw_lim, bool)
+            else 5
+        )
+        self._cotizaciones_busquedas += 1
+        try:
+            res = await listar(self._crm_conv_id, q=q, status=estado, limit=limite)
+        except (CrmConflict, CrmError) as exc:
+            logger.warning("buscar_cotizaciones: error CRM: %s", exc)
+            return {
+                "ok": False,
+                "error": "crm_error",
+                "detalle": "no se pudo consultar el historial de cotizaciones",
+            }
+        cotizaciones = res.get("quotes") if isinstance(res, dict) else []
+        return {
+            "ok": True,
+            "total": len(cotizaciones) if isinstance(cotizaciones, list) else 0,
+            "cotizaciones": cotizaciones if isinstance(cotizaciones, list) else [],
+        }
+
+    async def _enviar_cotizacion_pdf(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not (self.cotizaciones and self.cotizaciones.get("supportsDocuments")):
+            return {
+                "ok": False,
+                "error": "sin_documentos",
+                "detalle": "este canal no permite enviar documentos PDF; comparte el enlace web oficial en tu texto",
+            }
+        quote_id = _una_linea(args.get("quote_id"), 64)
+        if not quote_id:
+            return {
+                "ok": False,
+                "error": "quote_id_requerido",
+                "detalle": "indica el quote_id (qt_...) exacto de la cotización",
+            }
+        if quote_id in self.cotizaciones_pdfs_enviados:
+            return {
+                "ok": True,
+                "nota": "ese PDF de cotización ya salió en este turno; no lo repitas",
+            }
+        if len(self.cotizaciones_pdfs_enviados) >= MAX_COTIZACION_PDFS_POR_TURNO:
+            return {
+                "ok": False,
+                "error": "limite_de_envios",
+                "detalle": "ya alcanzaste el límite de PDFs de cotización en este turno; comparte el enlace web",
+            }
+        enviar = getattr(self._ctx.crm, "enviar_cotizacion_pdf", None)
+        if enviar is None:
+            return {
+                "ok": False,
+                "error": "sin_documentos",
+                "detalle": "no se pueden enviar PDFs por aquí; comparte el enlace web oficial",
+            }
+        try:
+            res = await enviar(
+                self._crm_conv_id,
+                quote_id=quote_id,
+                reenviar=args.get("reenviar") is True,
+            )
+        except CrmConflict as exc:
+            if exc.code == "ya_enviado":
+                return {
+                    "ok": False,
+                    "error": "ya_enviado",
+                    "detalle": (
+                        "esa cotización en PDF ya salió hace poco: no la dupliques; dile que ya "
+                        "la tiene arriba en el chat y solo usa reenviar=true si pide reenvío explícito"
+                    ),
+                }
+            if exc.code == "delivery_uncertain":
+                return {
+                    "ok": False,
+                    "error": "delivery_uncertain",
+                    "detalle": (
+                        "el envío anterior del PDF tuvo resultado incierto; NO digas que salió el PDF "
+                        "ni reenvíes automáticamente. Comparte el enlace web oficial y pregunta si desea reenvío del PDF"
+                    ),
+                }
+            if exc.code in ("quote_expired", "quote_cancelled", "quote_already_responded"):
+                return {
+                    "ok": False,
+                    "error": exc.code,
+                    "detalle": (
+                        f"no se pudo enviar el PDF porque la cotización está en estado {exc.code}; "
+                        "NO digas que salió el PDF; informa el estado y ofrece generar una nueva vigente si corresponde"
+                    ),
+                }
+            logger.warning("enviar_cotizacion_pdf %s: rechazado (%s)", quote_id, exc.code)
+            return {
+                "ok": False,
+                "error": exc.code or "no_enviado",
+                "detalle": (
+                    "no salió el PDF de la cotización: NO digas que lo enviaste; "
+                    "comparte el enlace web oficial en tu respuesta"
+                ),
+            }
+        except CrmError as exc:
+            logger.warning("enviar_cotizacion_pdf %s: error CRM: %s", quote_id, exc)
+            return {
+                "ok": False,
+                "error": "no_enviado",
+                "detalle": (
+                    "no salió el PDF de la cotización: NO digas que lo enviaste; "
+                    "comparte el enlace web oficial en tu respuesta"
+                ),
+            }
+
+        self.cotizaciones_pdfs_enviados.append(quote_id)
+        return {
+            "ok": True,
+            "deduplicated": bool(res.get("deduplicated")),
+            "quoteId": quote_id,
+            "number": res.get("number"),
+            "publicUrl": res.get("publicUrl"),
+            "status": "sent",
+            "nota": (
+                "el PDF de la cotización ya salió; resume el número, total, vigencia y comparte "
+                "publicUrl para que pueda revisarla o aceptarla en línea"
+            ),
         }
 
     def _handoff(self, args: dict[str, Any]) -> dict[str, Any]:

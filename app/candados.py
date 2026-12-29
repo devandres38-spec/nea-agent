@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from urllib.parse import urlsplit
 
 
 def _plano(texto: str) -> str:
@@ -123,6 +124,9 @@ _ENVIO_PREVIO = re.compile(
 # Solo los que nombran un archivo: sin «formas de pago» ni «te lo mandé», que
 # también describen una respuesta rápida que sí salió en el turno (259).
 _SOLO_ARCHIVO = r"(?:folleto|pdf|documento|archivo|itinerario|brochure|ficha tecnica|lista de precios)"
+_DOC_DISTINTO_PDF = re.compile(
+    r"\b(?:folleto|brochure|itinerario|ficha tecnica|lista de precios)\b"
+)
 _ENVIO_DE_ARCHIVO = tuple(
     re.compile(p.pattern.replace(_ARCHIVO, _SOLO_ARCHIVO)) for p in _ENVIO[:2]
 )
@@ -134,6 +138,7 @@ def afirma_documento_enviado(
     *,
     ignorar_catalogo_pdf: bool = False,
     ignorar_catalogo_ficha: bool = False,
+    ignorar_cotizacion_pdf: bool = False,
 ) -> bool:
     """¿La respuesta dice que le acaba de mandar un archivo al cliente?
 
@@ -142,12 +147,12 @@ def afirma_documento_enviado(
     cliente se queda buscando un PDF que nunca llegó.
 
     `solo_archivos`: en el turno sí salió una respuesta rápida (259) o un recurso
-    de catálogo, y «te lo mandé» o «te mandé las formas de pago» pueden hablar
-    de él. Entonces solo cuenta la frase que nombra un archivo.
+    de catálogo/cotización, y «te lo mandé» o «te mandé las formas de pago» pueden
+    hablar de él. Entonces solo cuenta la frase que nombra un archivo.
 
-    `ignorar_catalogo_pdf` / `ignorar_catalogo_ficha`: eximen por oración los
-    envíos de catálogo ya confirmados en este turno, sin eximir otras oraciones
-    del mismo mensaje que afirmen un documento no enviado.
+    `ignorar_catalogo_pdf` / `ignorar_catalogo_ficha` / `ignorar_cotizacion_pdf`:
+    eximen por oración los envíos ya confirmados en este turno, sin eximir otras
+    oraciones del mismo mensaje que afirmen un documento no enviado.
     """
     if not texto:
         return False
@@ -158,6 +163,12 @@ def afirma_documento_enviado(
         if ignorar_catalogo_pdf and _oracion_afirma_catalogo_pdf(oracion, solo_explicito_catalogo=True):
             continue
         if ignorar_catalogo_ficha and _oracion_afirma_catalogo_ficha(oracion, tiene_url_en_mensaje=False):
+            continue
+        if (
+            ignorar_cotizacion_pdf
+            and not _DOC_DISTINTO_PDF.search(oracion)
+            and _oracion_afirma_cotizacion_pdf(oracion, solo_explicito_cotizacion=False)
+        ):
             continue
         if any(p.search(oracion) for p in patrones):
             return True
@@ -243,21 +254,21 @@ _OFERTA_CONDICIONAL_CATALOGO = re.compile(
 
 _CATALOGO_VERBO = (
     r"(?:"
-    r"\b(?:te|le)\s+(?:acabo\s+de\s+)?(?:mande|envie|comparti|adjunte|pase|reenvie|deje|dejo"
+    r"\b(?:te|le|se)\s+(?:(?:lo|la|los|las)\s+)?(?:acabo\s+de\s+)?(?:mande|envie|comparti|adjunte|pase|reenvie|deje|dejo"
     r"|mandar|enviar|compartir|mando|envio|comparto|adjunto|reenvio)\b"
     r"|\bacabo\s+de\s+(?:enviarte|mandarte|compartirte|pasarte|adjuntarte|reenviarte"
     r"|enviarle|mandarle|compartirle|pasarle|adjuntarle|reenviarle)\b"
-    r"|\b(?:te|le)\s+he\s+(?:enviado|mandado|compartido|adjuntado|pasado|reenviado)\b"
+    r"|\b(?:te|le)\s+(?:(?:lo|la|los|las)\s+)?he\s+(?:enviado|mandado|compartido|adjuntado|pasado|reenviado)\b"
     r"|\b(?:ya\s+)?(?:quedo|esta)\s+(?:enviad|mandad|compartid|adjuntad)[oa]\b"
     r"|\b(?:ya\s+)?se\s+(?:envio|mando|compartio|adjunto)\b"
-    r"|\bya\s+(?:te|le)\s+(?:llego|envie|mande|comparti|salio)\b"
-    r"|\b(?:ahi|aqui|alli|aca)\s+(?:(?:te|le)\s+)?(?:va|van|mando|envio|dejo|deje|comparto|tienes|tiene)\b"
+    r"|\bya\s+(?:te|le)\s+(?:(?:lo|la|los|las)\s+)?(?:llego|envie|mande|comparti|salio)\b"
+    r"|\b(?:ahi|aqui|alli|aca)\s+(?:(?:te|le)\s+)?(?:(?:lo|la|los|las)\s+)?(?:va|van|mando|envio|dejo|deje|comparto|tienes|tiene)\b"
     r")"
 )
 _CATALOGO_ADJUNTO_VERBO = (
-    r"(?:\b(?:te|le)\s+(?:acabo\s+de\s+)?(?:adjunte|adjunto)\b"
+    r"(?:\b(?:te|le)\s+(?:(?:lo|la|los|las)\s+)?(?:acabo\s+de\s+)?(?:adjunte|adjunto)\b"
     r"|\bacabo\s+de\s+adjuntar(?:te|le)\b"
-    r"|\b(?:te|le)\s+he\s+adjuntado\b"
+    r"|\b(?:te|le)\s+(?:(?:lo|la|los|las)\s+)?he\s+adjuntado\b"
     r"|\b(?:ya\s+)?(?:quedo|esta)\s+adjuntad[oa]\b"
     r"|\b(?:ya\s+)?se\s+adjunto\b)"
 )
@@ -384,16 +395,112 @@ def afirma_catalogo_ficha_enviada(
     return False
 
 
+# --- Cotizaciones Fase 2: confirmación verificada de PDF y creación --------
+
+_COTIZACION_PDF_EXPLICITO = (
+    r"(?:cotizacion\s+(?:[^.!?]{0,35}\s+)?(?:en\s+)?pdf"
+    r"|pdf\s+de\s+(?:la|tu|su)\s+cotizacion"
+    r"|(?:documento|archivo)\s+de\s+(?:la|tu|su)\s+cotizacion"
+    r"|cotizacion\s+(?:adjunta|descargable))"
+)
+_COTIZACION_PDF_OBJ = rf"(?:{_COTIZACION_PDF_EXPLICITO}|pdf)"
+
+_ENVIO_COTIZACION_PDF_EXPLICITO = (
+    re.compile(rf"{_CATALOGO_VERBO}[^.!?]{{0,45}}\b{_COTIZACION_PDF_EXPLICITO}\b"),
+    re.compile(rf"{_CATALOGO_ADJUNTO_VERBO}[^.!?]{{0,35}}\bcotizacion\b"),
+)
+_ENVIO_COTIZACION_PDF = (
+    re.compile(rf"{_CATALOGO_VERBO}[^.!?]{{0,45}}\b{_COTIZACION_PDF_OBJ}\b"),
+    re.compile(rf"{_CATALOGO_ADJUNTO_VERBO}[^.!?]{{0,35}}\bcotizacion\b"),
+)
+
+_CREACION_COTIZACION = (
+    re.compile(
+        r"\b(?:(?:ya\s+)?(?:te|le)\s+(?:acabo\s+de\s+)?(?:genere|cree|emiti|elabore|prepare|arme"
+        r"|generar|crear|emitir|elaborar|preparar)"
+        r"|(?:ya\s+)?(?:cree|genere|emiti|elabore|prepare|arme)"
+        r"|(?:ya\s+)?se\s+(?:genero|creo|emitio|elaboro|preparo)"
+        r"|acabo\s+de\s+(?:generar|crear|emitir|elaborar|preparar)(?:te|le)?"
+        r"|(?:(?:te|le)\s+)?he\s+(?:generado|creado|emitido|elaborado|preparado))\b"
+        r"[^.!?]{0,35}\bcotizacion\b"
+    ),
+    re.compile(
+        r"\b(?:tu|la|su)\s+cotizacion\b[^.!?]{0,25}\b(?:ya\s+)?(?:quedo|fue)\s+"
+        r"(?:cread|generad|emitid|elaborad|registrad)[ao]\b"
+    ),
+)
+
+_REPORTE_COTIZACION_PREVIA = re.compile(
+    r"\bfue\s+(?:cread|generad|emitid|elaborad|registrad)[ao]\s+(?:el\s+\d|el\s+(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo)|ayer|hace)\b"
+    r"|\bque\s+(?:te|le|se)\s+(?:genere|cree|emiti|genero|creo|emitio)\b"
+    r"|\b(?:sigue\s+vigente|ya\s+figura|ya\s+esta\s+vigente|vencio\s+el)\b"
+)
+
+
+def _oracion_afirma_cotizacion_pdf(
+    oracion: str, *, solo_explicito_cotizacion: bool = False
+) -> bool:
+    if _saltar_oracion_catalogo(oracion):
+        return False
+    patrones = (
+        _ENVIO_COTIZACION_PDF_EXPLICITO
+        if solo_explicito_cotizacion
+        else _ENVIO_COTIZACION_PDF
+    )
+    return any(p.search(oracion) for p in patrones)
+
+
+def afirma_cotizacion_pdf_enviada(
+    texto: str | None, *, solo_explicito_cotizacion: bool = False
+) -> bool:
+    """¿La respuesta afirma que acaba de enviar una cotización en PDF?"""
+    if not texto:
+        return False
+    for oracion in _oraciones_con_urls(_plano(texto)):
+        if _oracion_afirma_cotizacion_pdf(
+            oracion, solo_explicito_cotizacion=solo_explicito_cotizacion
+        ):
+            return True
+    return False
+
+
+def afirma_cotizacion_creada(texto: str | None) -> bool:
+    """¿La respuesta afirma que acaba de crear/emitir una cotización nueva?
+
+    Excluye preguntas, negaciones, ofertas condicionales y referencias a
+    cotizaciones previas o reportes de estado existentes.
+    """
+    if not texto:
+        return False
+    for oracion in _oraciones_con_urls(_plano(texto)):
+        if _saltar_oracion_catalogo(oracion) or _REPORTE_COTIZACION_PREVIA.search(oracion):
+            continue
+        if any(p.search(oracion) for p in _CREACION_COTIZACION):
+            return True
+    return False
+
+
 # --- Enlaces inventados ---------------------------------------------------
 
 _URL = re.compile(r"(?:https?://|www\.)[^\s<>()\[\]{}\"'«»]+", re.I)
 
 
 def _norm_url(url: str) -> str:
-    u = url.lower().rstrip(".,;:!?…)»\"'")
-    u = re.sub(r"^https?://", "", u)
-    u = re.sub(r"^www\.", "", u)
-    return u.rstrip("/")
+    """Normaliza esquema, host (minúsculas y sin `www.`) y `/` final.
+
+    Preserva mayúsculas/minúsculas en ruta, query y fragmento para detectar
+    mutaciones en tokens públicos (como `/cotizacion/<token>`).
+    """
+    u = url.rstrip(".,;:!?…)»\"'")
+    has_scheme = bool(re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", u))
+    parsed = urlsplit(u if has_scheme else f"https://{u}")
+    host = parsed.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = parsed.path.rstrip("/")
+    query = f"?{parsed.query}" if parsed.query else ""
+    fragment = f"#{parsed.fragment}" if parsed.fragment else ""
+    return f"{host}{path}{query}{fragment}"
 
 
 def enlaces(texto: str | None) -> list[str]:

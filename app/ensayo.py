@@ -248,6 +248,37 @@ class CrmDeEnsayo:
             booking["next"] = None
         return {"ok": True, "simulated": True}
 
+    async def listar_cotizaciones(
+        self,
+        conversation_id: str,
+        *,
+        q: str | None = None,
+        status: str | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+    ) -> dict[str, Any]:
+        return {"quotes": []}
+
+    async def crear_cotizacion(
+        self,
+        conversation_id: str,
+        *,
+        items: list[dict[str, Any]],
+        titulo: str | None = None,
+        observaciones: str | None = None,
+        reemplazar_quote_id: str | None = None,
+    ) -> dict[str, Any]:
+        raise CrmConflict("quotes_disabled", {"error": {"code": "quotes_disabled"}})
+
+    async def enviar_cotizacion_pdf(
+        self,
+        conversation_id: str,
+        *,
+        quote_id: str,
+        reenviar: bool = False,
+    ) -> dict[str, Any]:
+        raise CrmConflict("quotes_disabled", {"error": {"code": "quotes_disabled"}})
+
     async def post_reset(self, conversation_id: str) -> None:
         return None
 

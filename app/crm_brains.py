@@ -57,6 +57,12 @@ TIEMPO_CATALOGO_BUSQUEDA = 5.0
 TIEMPO_CATALOGO_ENVIO = 30.0
 RUTA_CATALOGO = "/api/brains/catalog"
 RUTA_CATALOGO_SHARE = "/api/brains/catalog/share"
+# Cotizaciones Fase 2: búsqueda (5 s), creación atómica (10 s) y envío PDF (30 s).
+TIEMPO_COTIZACION_BUSQUEDA = 5.0
+TIEMPO_COTIZACION_CREAR = 10.0
+TIEMPO_COTIZACION_ENVIO = 30.0
+RUTA_COTIZACIONES = "/api/brains/quotes"
+RUTA_COTIZACIONES_SHARE = "/api/brains/quotes/share"
 
 # vocerocrm-cloud 237: el CRM sabe rechazar la respuesta de un turno que el
 # cliente dejó atrás (escribió otra vez mientras Nea pensaba). Lo anuncia en
@@ -335,6 +341,107 @@ class BrainsCrmClient(CrmClient):
             )
         if not response.is_success:
             raise CrmError(f"catalogo share ({kind}): HTTP {response.status_code}")
+        return _payload(response)
+
+    async def listar_cotizaciones(
+        self,
+        conversation_id: str,
+        *,
+        q: str | None = None,
+        status: str | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+    ) -> dict[str, Any]:
+        """Cotizaciones Fase 2 — `GET /api/brains/quotes` (consulta bajo demanda)."""
+        params: dict[str, Any] = {"conversationId": conversation_id}
+        if q:
+            params["q"] = q
+        if status and status != "all":
+            params["status"] = status
+        if limit is not None:
+            params["limit"] = str(int(limit))
+        if offset is not None and offset > 0:
+            params["offset"] = str(int(offset))
+        response = await self._request(
+            "GET",
+            RUTA_COTIZACIONES,
+            params=params,
+            timeout=TIEMPO_COTIZACION_BUSQUEDA,
+        )
+        if response.status_code == 404:
+            raise CrmConflict(_conflict_code(response) or "not_found", _payload(response))
+        if response.status_code != 200:
+            raise CrmError(f"cotizaciones listar: HTTP {response.status_code}")
+        return _payload(response)
+
+    async def crear_cotizacion(
+        self,
+        conversation_id: str,
+        *,
+        items: list[dict[str, Any]],
+        titulo: str | None = None,
+        observaciones: str | None = None,
+        reemplazar_quote_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Cotizaciones Fase 2 — `POST /api/brains/quotes` (creación atómica oficial)."""
+        cuerpo: dict[str, Any] = {
+            "dispatchId": self.despacho_de(conversation_id),
+            "conversationId": conversation_id,
+            "items": list(items),
+        }
+        if titulo:
+            cuerpo["title"] = titulo
+        if observaciones:
+            cuerpo["notes"] = observaciones
+        if reemplazar_quote_id:
+            cuerpo["replaceQuoteId"] = reemplazar_quote_id
+        if self.supports_superado:
+            cuerpo["dropIfSuperseded"] = True
+        response = await self._request(
+            "POST",
+            RUTA_COTIZACIONES,
+            json=cuerpo,
+            timeout=TIEMPO_COTIZACION_CREAR,
+        )
+        if response.status_code in (404, 409, 422, 429):
+            raise CrmConflict(
+                _conflict_code(response) or f"http_{response.status_code}",
+                _payload(response),
+            )
+        if not response.is_success:
+            raise CrmError(f"cotizaciones crear: HTTP {response.status_code}")
+        return _payload(response)
+
+    async def enviar_cotizacion_pdf(
+        self,
+        conversation_id: str,
+        *,
+        quote_id: str,
+        reenviar: bool = False,
+    ) -> dict[str, Any]:
+        """Cotizaciones Fase 2 — `POST /api/brains/quotes/share` (envío PDF atómico)."""
+        cuerpo: dict[str, Any] = {
+            "dispatchId": self.despacho_de(conversation_id),
+            "conversationId": conversation_id,
+            "quoteId": quote_id,
+        }
+        if reenviar:
+            cuerpo["reenviar"] = True
+        if self.supports_superado:
+            cuerpo["dropIfSuperseded"] = True
+        response = await self._request(
+            "POST",
+            RUTA_COTIZACIONES_SHARE,
+            json=cuerpo,
+            timeout=TIEMPO_COTIZACION_ENVIO,
+        )
+        if response.status_code in (404, 409, 422, 429):
+            raise CrmConflict(
+                _conflict_code(response) or f"http_{response.status_code}",
+                _payload(response),
+            )
+        if not response.is_success:
+            raise CrmError(f"cotizaciones share ({quote_id}): HTTP {response.status_code}")
         return _payload(response)
 
     async def list_bookings(self, conversation_id: str) -> list[dict[str, Any]]:

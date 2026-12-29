@@ -22,6 +22,7 @@ from app.state import Conversation, OfferedSlot
 from app.tools import (
     campos_ficha_del_contexto,
     catalogo_del_contexto,
+    cotizaciones_del_contexto,
     documentos_del_contexto,
     etapas_siguientes,
     fuentes_del_contexto,
@@ -511,6 +512,72 @@ def _lineas_catalogo(context: dict | None) -> list[str]:
     return partes
 
 
+def _lineas_cotizaciones(context: dict | None) -> list[str]:
+    """Cotizaciones Fase 2 — guía compacta y verificada para cotizar desde el catálogo.
+
+    Sin `context.quotes` devuelve `[]` para mantener el prompt idéntico byte a byte.
+    """
+    cot = cotizaciones_del_contexto(context)
+    if not cot:
+        return []
+
+    moneda = cot.get("currency", "COP")
+    vigencia = cot.get("defaultValidityDays", 15)
+    puede_pdf = bool(cot.get("supportsDocuments"))
+    total_count = int(cot.get("totalCount") or 0)
+    recientes = cot.get("recent") or []
+
+    partes: list[str] = [
+        f"- COTIZACIONES OFICIALES (moneda {moneda}, vigencia por defecto {vigencia} días; "
+        "el CRM calcula totales, consecutivos y enlaces como única fuente de verdad).",
+        "  Distingue consulta de precio vs cotización formal: si solo pregunta cuánto vale algo, "
+        "responde con `buscar_catalogo` sin llamar `crear_cotizacion`. Si pide cotizar, verifica "
+        "primero ítems y precios en `buscar_catalogo`; si falta saber qué producto/servicio o "
+        "cantidad quiere, haz máximo UNA pregunta breve (sin volver a pedir datos que ya dio). "
+        "Nunca inventes precios, descuentos, financiación ni ítems sin precio definido: si pide "
+        "descuento especial, ítem sin precio, ítem fuera del catálogo o condición comercial no "
+        "autorizada, escala con `handoff` sin crear cotización. Respeta las reglas del sector "
+        "(p. ej. sin diagnósticos médicos para cotizar) y nunca llames `crear_cotizacion` para "
+        "un servicio alternativo (como una valoración) sin confirmación explícita previa del cliente.",
+    ]
+
+    if puede_pdf:
+        partes.append(
+            "  Al crear una cotización con `crear_cotizacion`, llama luego "
+            "`gestionar_cotizacion(accion='enviar_pdf', quote_id=...)` para entregar el PDF; "
+            "confirma el archivo PDF únicamente si devuelve ok=true e incluye número, total exacto, "
+            "vigencia y `publicUrl` oficial. Si el PDF falla, comparte `publicUrl` sin afirmar que "
+            "salió un PDF. Para modificar una cotización activa (`issued`/`sent`), usa "
+            "`crear_cotizacion` con `reemplazar_quote_id` (la anterior se reemplaza solo cuando se "
+            "entrega la nueva); no reemplaces cotizaciones ya aceptadas o rechazadas."
+        )
+    else:
+        partes.append(
+            "  Por este canal no es posible enviar archivos PDF: tras `crear_cotizacion`, comparte "
+            "en texto el número, total exacto, vigencia y `publicUrl` oficial, sin afirmar que salió "
+            "un PDF. Para modificar una cotización activa (`issued`/`sent`), usa `crear_cotizacion` "
+            "con `reemplazar_quote_id`."
+        )
+
+    if recientes:
+        resumen = "; ".join(
+            f"{q['number']} (id={q['id']}, estado={q.get('effectiveStatus') or q.get('status')}, "
+            f"total={q.get('totalFormatted') or ''}"
+            + (f", vence={q['validUntil']}" if q.get("validUntil") else "")
+            + (f", enlace={q['publicUrl']}" if q.get("publicUrl") else "")
+            + ")"
+            for q in recientes
+        )
+        partes.append(f"  Cotizaciones recientes de este cliente: {resumen}.")
+    if total_count > len(recientes):
+        partes.append(
+            f"  Hay {total_count} cotizaciones registradas en total: si el cliente pregunta por una "
+            "más antigua que no está arriba, consúltala con `gestionar_cotizacion(accion='buscar', ...)`."
+        )
+
+    return partes
+
+
 def _lineas_campos_de_ficha(context: dict | None, profile: BusinessProfile) -> list[str]:
     """vocerocrm-cloud 308 — los campos de ficha que definió el negocio.
 
@@ -760,6 +827,7 @@ def build_system_prompt(
     lines.extend(_lineas_documentos(context))
     lines.extend(_lineas_respuestas_rapidas(context))
     lines.extend(_lineas_catalogo(context))
+    lines.extend(_lineas_cotizaciones(context))
 
     contact = (context or {}).get("contact") or {}
     lead = (context or {}).get("lead") or {}

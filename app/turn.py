@@ -29,6 +29,8 @@ from app.candados import (
     afirma_agendado,
     afirma_catalogo_ficha_enviada,
     afirma_catalogo_pdf_enviado,
+    afirma_cotizacion_creada,
+    afirma_cotizacion_pdf_enviada,
     afirma_documento_enviado,
     afirma_respuesta_enviada,
     enlaces_ajenos,
@@ -54,7 +56,9 @@ from app.tools import (
     catalogo_del_contexto,
     con_campos_de_ficha,
     con_catalogo,
+    con_cotizaciones,
     con_mover_etapa,
+    cotizaciones_del_contexto,
     etapas_siguientes,
     profesionales_del_contexto,
     fuentes_del_contexto,
@@ -621,6 +625,7 @@ async def _responder(
         respuestas=respuestas_del_contexto(context),
         campos_ficha=campos_ficha_del_contexto(context),
         catalogo=catalogo_del_contexto(context),
+        cotizaciones=cotizaciones_del_contexto(context),
     )
     try:
         final_text = await _tool_loop(ctx, messages, runtime)
@@ -714,6 +719,10 @@ async def _responder(
                 segundo = "volvió a decir que mandó el catálogo en PDF sin haberlo enviado"
             elif _catalogo_ficha_no_enviada(final_text, runtime):
                 segundo = "volvió a decir que mandó una ficha o foto del catálogo sin haberla enviado"
+            elif _cotizacion_pdf_no_enviada(final_text, runtime):
+                segundo = "volvió a decir que mandó la cotización en PDF sin haberla enviado"
+            elif _cotizacion_no_creada(final_text, runtime):
+                segundo = "volvió a decir que creó una cotización sin haberla emitido"
         if segundo is not None:
             logger.error(
                 "turno %s: tampoco la segunda sirve (%s) — acuse y traspaso a una persona",
@@ -1021,6 +1030,21 @@ def _motivo_candado(texto: str | None, runtime: Any, conocido: str) -> str | Non
             "admite imágenes, llama enviar_ficha_catalogo AHORA y confirma solo si devuelve "
             "ok=true; si no tiene foto o no salió, comparte los datos y el enlace web oficial"
         )
+    if _cotizacion_pdf_no_enviada(texto, runtime):
+        return (
+            "decía que le enviaste la cotización en PDF, pero no hay ningún envío de PDF "
+            "de cotización confirmado en este turno. Si este canal admite PDFs, llama "
+            "gestionar_cotizacion(accion='enviar_pdf', quote_id=...) AHORA y confirma solo "
+            "si devuelve ok=true; si falló o el canal no admite PDFs, no digas que salió "
+            "el PDF y comparte el enlace web oficial de la cotización"
+        )
+    if _cotizacion_no_creada(texto, runtime):
+        return (
+            "decía que creaste o emitiste una cotización nueva, pero no se registró ninguna "
+            "cotización en este turno. Si corresponde cotizar ítems con precio oficial, "
+            "llama crear_cotizacion AHORA; si no se pudo emitir, dilo con honestidad sin "
+            "darla por creada"
+        )
     ajenos = enlaces_ajenos(texto, conocido)
     if ajenos:
         return (
@@ -1047,12 +1071,14 @@ def _documento_no_enviado(texto: str | None, runtime: Any) -> bool:
         getattr(runtime, "respuestas_enviadas", None)
         or getattr(runtime, "catalogo_fichas_enviadas", None)
         or getattr(runtime, "catalogo_pdfs_enviados", None)
+        or getattr(runtime, "cotizaciones_pdfs_enviados", None)
     )
     return afirma_documento_enviado(
         texto,
         solo_archivos=otro_envio,
         ignorar_catalogo_pdf=bool(getattr(runtime, "catalogo_pdfs_enviados", None)),
         ignorar_catalogo_ficha=bool(getattr(runtime, "catalogo_fichas_enviadas", None)),
+        ignorar_cotizacion_pdf=bool(getattr(runtime, "cotizaciones_pdfs_enviados", None)),
     )
 
 
@@ -1066,11 +1092,12 @@ def _respuesta_no_enviada(texto: str | None, runtime: Any) -> bool:
         return False
     if getattr(runtime, "respuestas_enviadas", None):
         return False
-    # Si salió un documento o un recurso de catálogo, «te lo mandé» puede ser él.
+    # Si salió un documento o un recurso de catálogo/cotización, «te lo mandé» puede ser él.
     otro_envio = bool(
         getattr(runtime, "documentos_enviados", None)
         or getattr(runtime, "catalogo_fichas_enviadas", None)
         or getattr(runtime, "catalogo_pdfs_enviados", None)
+        or getattr(runtime, "cotizaciones_pdfs_enviados", None)
     )
     return afirma_respuesta_enviada(texto, generico=not otro_envio)
 
@@ -1081,11 +1108,14 @@ def _catalogo_pdf_no_enviado(texto: str | None, runtime: Any) -> bool:
         return False
     if getattr(runtime, "catalogo_pdfs_enviados", None):
         return False
-    # Si en este turno sí salió un documento del negocio (`enviar_documento`),
+    # Si en este turno sí salió un documento del negocio o una cotización PDF,
     # solo exigir verificación cuando la frase nombra explícitamente el catálogo.
     return afirma_catalogo_pdf_enviado(
         texto,
-        solo_explicito_catalogo=bool(getattr(runtime, "documentos_enviados", None)),
+        solo_explicito_catalogo=bool(
+            getattr(runtime, "documentos_enviados", None)
+            or getattr(runtime, "cotizaciones_pdfs_enviados", None)
+        ),
     )
 
 
@@ -1105,6 +1135,30 @@ def _catalogo_ficha_no_enviada(texto: str | None, runtime: Any) -> bool:
         solo_explicito_catalogo=bool(getattr(runtime, "documentos_enviados", None)),
         ignorar_imagen_generica=qr_con_imagen,
     )
+
+
+def _cotizacion_pdf_no_enviada(texto: str | None, runtime: Any) -> bool:
+    """Cotizaciones Fase 2 — afirma envío de cotización en PDF sin confirmación 2xx."""
+    if not getattr(runtime, "cotizaciones", None):
+        return False
+    if getattr(runtime, "cotizaciones_pdfs_enviados", None):
+        return False
+    return afirma_cotizacion_pdf_enviada(
+        texto,
+        solo_explicito_cotizacion=bool(
+            getattr(runtime, "documentos_enviados", None)
+            or getattr(runtime, "catalogo_pdfs_enviados", None)
+        ),
+    )
+
+
+def _cotizacion_no_creada(texto: str | None, runtime: Any) -> bool:
+    """Cotizaciones Fase 2 — afirma creación de cotización nueva sin confirmación 2xx."""
+    if not getattr(runtime, "cotizaciones", None):
+        return False
+    if getattr(runtime, "cotizaciones_creadas", None):
+        return False
+    return afirma_cotizacion_creada(texto)
 
 
 def _correccion(texto: str | None, motivo: str) -> str:
@@ -1192,23 +1246,26 @@ async def _tool_loop(
             messages,
             # vocerocrm-cloud 308: sin campos de ficha, `con_campos_de_ficha`
             # devuelve el catálogo tal cual.
-            tools=con_catalogo(
-                con_campos_de_ficha(con_enviar_respuesta_rapida(con_enviar_documento(con_consultar_fuente(
-                    solo_encendidas(
-                        con_mover_etapa(
-                            tool_schemas(
-                                ctx.agenda_enabled,
-                                bool(getattr(ctx.crm, "supports_agenda_v2", False)),
-                                bool(getattr(ctx.crm, "supports_coordination", False)),
+            tools=con_cotizaciones(
+                con_catalogo(
+                    con_campos_de_ficha(con_enviar_respuesta_rapida(con_enviar_documento(con_consultar_fuente(
+                        solo_encendidas(
+                            con_mover_etapa(
+                                tool_schemas(
+                                    ctx.agenda_enabled,
+                                    bool(getattr(ctx.crm, "supports_agenda_v2", False)),
+                                    bool(getattr(ctx.crm, "supports_coordination", False)),
+                                ),
+                                getattr(runtime, "etapas", []),
                             ),
-                            getattr(runtime, "etapas", []),
+                            getattr(runtime, "_profile", None),
                         ),
-                        getattr(runtime, "_profile", None),
-                    ),
-                    getattr(runtime, "fuentes", []),
-                ), getattr(runtime, "documentos", [])), getattr(runtime, "respuestas", [])),
-                    getattr(runtime, "campos_ficha", [])),
-                getattr(runtime, "catalogo", None),
+                        getattr(runtime, "fuentes", []),
+                    ), getattr(runtime, "documentos", [])), getattr(runtime, "respuestas", [])),
+                        getattr(runtime, "campos_ficha", [])),
+                    getattr(runtime, "catalogo", None),
+                ),
+                getattr(runtime, "cotizaciones", None),
             ),
         )
         if not reply.tool_calls:

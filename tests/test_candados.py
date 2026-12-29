@@ -197,3 +197,26 @@ def test_afirma_documento_enviado(texto):
 @pytest.mark.parametrize("texto", NO_ENVIOS)
 def test_no_afirma_documento_enviado(texto):
     assert not afirma_documento_enviado(texto)
+
+
+def test_norm_url_preserva_mayusculas_en_ruta_y_normaliza_host():
+    from app.candados import enlaces_ajenos
+
+    conocido = "Enlace oficial: https://dev.aliantiscrm.com/cotizacion/AbCdEf123456?Ref=XyZ"
+    # Mismo host con distinta capitalización / www / barra final en ruta: válido
+    assert (
+        enlaces_ajenos(
+            "Aquí tienes tu cotización: HTTPS://WWW.Dev.AliantisCRM.com/cotizacion/AbCdEf123456/?Ref=XyZ",
+            conocido,
+        )
+        == []
+    )
+    # Mutación de capitalización en el path/token o query: detectado como enlace ajeno
+    assert enlaces_ajenos(
+        "Aquí tienes tu cotización: https://dev.aliantiscrm.com/cotizacion/abcdef123456?Ref=XyZ",
+        conocido,
+    ) == ["https://dev.aliantiscrm.com/cotizacion/abcdef123456?Ref=XyZ"]
+    assert enlaces_ajenos(
+        "Aquí tienes tu cotización: https://dev.aliantiscrm.com/cotizacion/AbCdEf123456?Ref=xyz",
+        conocido,
+    ) == ["https://dev.aliantiscrm.com/cotizacion/AbCdEf123456?Ref=xyz"]
