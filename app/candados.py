@@ -128,22 +128,36 @@ _ENVIO_DE_ARCHIVO = tuple(
 )
 
 
-def afirma_documento_enviado(texto: str | None, solo_archivos: bool = False) -> bool:
+def afirma_documento_enviado(
+    texto: str | None,
+    solo_archivos: bool = False,
+    *,
+    ignorar_catalogo_pdf: bool = False,
+    ignorar_catalogo_ficha: bool = False,
+) -> bool:
     """¿La respuesta dice que le acaba de mandar un archivo al cliente?
 
     Sirve para atrapar el caso real del 1-dic-2026 (un negocio de excursiones): «te mandé el
     folleto con todos los detalles» sin haber llamado `enviar_documento`. El
     cliente se queda buscando un PDF que nunca llegó.
 
-    `solo_archivos`: en el turno sí salió una respuesta rápida (259), y «te lo
-    mandé» o «te mandé las formas de pago» pueden hablar de ella. Entonces solo
-    cuenta la frase que nombra un archivo.
+    `solo_archivos`: en el turno sí salió una respuesta rápida (259) o un recurso
+    de catálogo, y «te lo mandé» o «te mandé las formas de pago» pueden hablar
+    de él. Entonces solo cuenta la frase que nombra un archivo.
+
+    `ignorar_catalogo_pdf` / `ignorar_catalogo_ficha`: eximen por oración los
+    envíos de catálogo ya confirmados en este turno, sin eximir otras oraciones
+    del mismo mensaje que afirmen un documento no enviado.
     """
     if not texto:
         return False
     patrones = _ENVIO_DE_ARCHIVO if solo_archivos else _ENVIO
-    for oracion in _oraciones(_plano(texto)):
+    for oracion in _oraciones_con_urls(_plano(texto)):
         if oracion.rstrip().endswith("?") or _ENVIO_PREVIO.search(oracion):
+            continue
+        if ignorar_catalogo_pdf and _oracion_afirma_catalogo_pdf(oracion, solo_explicito_catalogo=True):
+            continue
+        if ignorar_catalogo_ficha and _oracion_afirma_catalogo_ficha(oracion, tiene_url_en_mensaje=False):
             continue
         if any(p.search(oracion) for p in patrones):
             return True
@@ -195,6 +209,177 @@ def afirma_respuesta_enviada(texto: str | None, generico: bool = True) -> bool:
         if oracion.rstrip().endswith("?") or _ENVIO_PREVIO.search(oracion):
             continue
         if any(p.search(oracion) for p in patrones):
+            return True
+    return False
+
+
+# --- Catálogo Fase 2: confirmación verificada por recurso (PDF vs ficha/foto) ---
+
+def _oraciones_con_urls(texto: str) -> list[str]:
+    """Parte en oraciones preservando URLs (incluyendo `www.`) intactas."""
+    urls: list[str] = []
+
+    def _mask(match: re.Match[str]) -> str:
+        idx = len(urls)
+        urls.append(match.group(0))
+        return f"__URLTOKEN{idx}__"
+
+    enmascarado = _URL.sub(_mask, texto)
+    out: list[str] = []
+    for oracion in _oraciones(enmascarado):
+        for idx, url in enumerate(urls):
+            oracion = oracion.replace(f"__URLTOKEN{idx}__", url)
+        out.append(oracion)
+    return out
+
+
+_NEGACION_CATALOGO = re.compile(
+    r"\b(?:no|tampoco|sin|nunca)\s+(?:te|le|se|pude|puedo|logre|salio|he)\b"
+    r"|\bno\s+(?:salio|llego|se\s+envio|quedo\s+enviad[oa]|pude\s+enviar)\b"
+)
+_OFERTA_CONDICIONAL_CATALOGO = re.compile(
+    r"^(?:y\s+|pero\s+)?(?:si\b|cuando\b|en cuanto\b|quieres que|quiere que|desea que|te gustaria|le gustaria|puedo\b|podria\b)"
+)
+
+_CATALOGO_VERBO = (
+    r"(?:"
+    r"\b(?:te|le)\s+(?:acabo\s+de\s+)?(?:mande|envie|comparti|adjunte|pase|reenvie|deje|dejo"
+    r"|mandar|enviar|compartir|mando|envio|comparto|adjunto|reenvio)\b"
+    r"|\bacabo\s+de\s+(?:enviarte|mandarte|compartirte|pasarte|adjuntarte|reenviarte"
+    r"|enviarle|mandarle|compartirle|pasarle|adjuntarle|reenviarle)\b"
+    r"|\b(?:te|le)\s+he\s+(?:enviado|mandado|compartido|adjuntado|pasado|reenviado)\b"
+    r"|\b(?:ya\s+)?(?:quedo|esta)\s+(?:enviad|mandad|compartid|adjuntad)[oa]\b"
+    r"|\b(?:ya\s+)?se\s+(?:envio|mando|compartio|adjunto)\b"
+    r"|\bya\s+(?:te|le)\s+(?:llego|envie|mande|comparti|salio)\b"
+    r"|\b(?:ahi|aqui|alli|aca)\s+(?:(?:te|le)\s+)?(?:va|van|mando|envio|dejo|deje|comparto|tienes|tiene)\b"
+    r")"
+)
+_CATALOGO_ADJUNTO_VERBO = (
+    r"(?:\b(?:te|le)\s+(?:acabo\s+de\s+)?(?:adjunte|adjunto)\b"
+    r"|\bacabo\s+de\s+adjuntar(?:te|le)\b"
+    r"|\b(?:te|le)\s+he\s+adjuntado\b"
+    r"|\b(?:ya\s+)?(?:quedo|esta)\s+adjuntad[oa]\b"
+    r"|\b(?:ya\s+)?se\s+adjunto\b)"
+)
+
+_CATALOGO_PDF_EXPLICITO = (
+    r"(?:catalogo\s+(?:(?:en|de)\s+)?(?:[^.!?]{0,25}\s+)?(?:en\s+)?pdf"
+    r"|pdf\s+del\s+catalogo"
+    r"|catalogo\s+descargable"
+    r"|(?:documento|archivo)\s+del\s+catalogo)"
+)
+_CATALOGO_PDF_OBJ = rf"(?:{_CATALOGO_PDF_EXPLICITO}|pdf)"
+
+_ENVIO_CATALOGO_PDF_EXPLICITO = (
+    re.compile(rf"{_CATALOGO_VERBO}[^.!?]{{0,45}}\b{_CATALOGO_PDF_EXPLICITO}\b"),
+    re.compile(rf"{_CATALOGO_ADJUNTO_VERBO}[^.!?]{{0,35}}\bcatalogo\b"),
+)
+_ENVIO_CATALOGO_PDF = (
+    re.compile(rf"{_CATALOGO_VERBO}[^.!?]{{0,45}}\b{_CATALOGO_PDF_OBJ}\b"),
+    re.compile(rf"{_CATALOGO_ADJUNTO_VERBO}[^.!?]{{0,35}}\bcatalogo\b"),
+)
+
+_CATALOGO_FOTO_OBJ = (
+    r"(?:foto|fotografia|imagen|imagenes|portada)(?:\s+del?\s+(?:producto|servicio|tratamiento|catalogo))?"
+)
+_CATALOGO_FOTO_EXPLICITA = (
+    r"(?:(?:foto|fotografia|imagen|imagenes|portada)\s+(?:del?\s+(?:producto|servicio|tratamiento|catalogo)|con\s+precio)"
+    r"|ficha\s+con\s+(?:foto|imagen))"
+)
+_CATALOGO_FICHA_OBJ = (
+    r"ficha(?:\s+(?:(?:tecnica|completa)\s+)?(?:del?\s+[^.!?]{1,35}|con\s+(?:foto|imagen)))?"
+)
+_CATALOGO_FICHA_NO_TECNICA = (
+    r"ficha(?!\s+tecnica\b)(?:\s+(?:completa\s+)?(?:del?\s+[^.!?]{1,35}|con\s+(?:foto|imagen)))?"
+)
+
+_ENVIO_CATALOGO_FOTO = re.compile(rf"{_CATALOGO_VERBO}[^.!?]{{0,45}}\b{_CATALOGO_FOTO_OBJ}\b")
+_ENVIO_CATALOGO_FOTO_EXPLICITA = re.compile(
+    rf"{_CATALOGO_VERBO}[^.!?]{{0,45}}\b{_CATALOGO_FOTO_EXPLICITA}\b"
+)
+_ENVIO_CATALOGO_FICHA = re.compile(rf"{_CATALOGO_VERBO}[^.!?]{{0,45}}\b{_CATALOGO_FICHA_OBJ}\b")
+_ENVIO_CATALOGO_FICHA_NO_TECNICA = re.compile(
+    rf"{_CATALOGO_VERBO}[^.!?]{{0,45}}\b{_CATALOGO_FICHA_NO_TECNICA}\b"
+)
+
+
+def _saltar_oracion_catalogo(oracion: str) -> bool:
+    limpia = oracion.lstrip("¡¿ ")
+    return (
+        oracion.rstrip().endswith("?")
+        or bool(_ENVIO_PREVIO.search(oracion))
+        or bool(_NEGACION_CATALOGO.search(oracion))
+        or bool(_OFERTA_CONDICIONAL_CATALOGO.search(limpia))
+    )
+
+
+def _oracion_afirma_catalogo_pdf(oracion: str, *, solo_explicito_catalogo: bool = False) -> bool:
+    if _saltar_oracion_catalogo(oracion):
+        return False
+    patrones = _ENVIO_CATALOGO_PDF_EXPLICITO if solo_explicito_catalogo else _ENVIO_CATALOGO_PDF
+    return any(p.search(oracion) for p in patrones)
+
+
+def _oracion_afirma_catalogo_ficha(
+    oracion: str,
+    *,
+    tiene_url_en_mensaje: bool,
+    solo_explicito_catalogo: bool = False,
+    ignorar_imagen_generica: bool = False,
+) -> bool:
+    if _saltar_oracion_catalogo(oracion):
+        return False
+    patron_foto = _ENVIO_CATALOGO_FOTO_EXPLICITA if ignorar_imagen_generica else _ENVIO_CATALOGO_FOTO
+    if patron_foto.search(oracion):
+        return True
+    if not tiene_url_en_mensaje:
+        patron_ficha = _ENVIO_CATALOGO_FICHA_NO_TECNICA if solo_explicito_catalogo else _ENVIO_CATALOGO_FICHA
+        if patron_ficha.search(oracion):
+            return True
+    return False
+
+
+def afirma_catalogo_pdf_enviado(
+    texto: str | None, *, solo_explicito_catalogo: bool = False
+) -> bool:
+    """¿La respuesta afirma que acaba de enviar el catálogo en PDF?
+
+    Excluye preguntas, negaciones, ofertas condicionales, referencias a envíos
+    previos y comparticiones web sin mencionar PDF/archivo/adjunto.
+    """
+    if not texto:
+        return False
+    for oracion in _oraciones_con_urls(_plano(texto)):
+        if _oracion_afirma_catalogo_pdf(
+            oracion, solo_explicito_catalogo=solo_explicito_catalogo
+        ):
+            return True
+    return False
+
+
+def afirma_catalogo_ficha_enviada(
+    texto: str | None,
+    *,
+    solo_explicito_catalogo: bool = False,
+    ignorar_imagen_generica: bool = False,
+) -> bool:
+    """¿La respuesta afirma que acaba de enviar una foto o ficha del catálogo?
+
+    Si el mensaje incluye un enlace web (incluso en otra línea o `www.`),
+    mencionar «ficha» sin afirmar envío de foto/imagen se permite como
+    compartición web. Afirmar que se envió una foto/imagen siempre se valida
+    contra un envío real confirmado.
+    """
+    if not texto:
+        return False
+    tiene_url = bool(_URL.search(texto))
+    for oracion in _oraciones_con_urls(_plano(texto)):
+        if _oracion_afirma_catalogo_ficha(
+            oracion,
+            tiene_url_en_mensaje=tiene_url,
+            solo_explicito_catalogo=solo_explicito_catalogo,
+            ignorar_imagen_generica=ignorar_imagen_generica,
+        ):
             return True
     return False
 

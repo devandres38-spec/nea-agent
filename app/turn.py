@@ -27,6 +27,8 @@ from app.hostility import ALERT as HOSTILITY_ALERT, hostile_streak
 from app.candados import (
     MANIPULACION_ALERT,
     afirma_agendado,
+    afirma_catalogo_ficha_enviada,
+    afirma_catalogo_pdf_enviado,
     afirma_documento_enviado,
     afirma_respuesta_enviada,
     enlaces_ajenos,
@@ -49,7 +51,9 @@ from app.state import AppContext, BotMessage, InboundMessage, utcnow
 from app.tools import (
     ToolRuntime,
     campos_ficha_del_contexto,
+    catalogo_del_contexto,
     con_campos_de_ficha,
+    con_catalogo,
     con_mover_etapa,
     etapas_siguientes,
     profesionales_del_contexto,
@@ -616,6 +620,7 @@ async def _responder(
         documentos=documentos_del_contexto(context),
         respuestas=respuestas_del_contexto(context),
         campos_ficha=campos_ficha_del_contexto(context),
+        catalogo=catalogo_del_contexto(context),
     )
     try:
         final_text = await _tool_loop(ctx, messages, runtime)
@@ -674,8 +679,9 @@ async def _responder(
     )
     if motivo is not None:
         logger.warning("turno %s: la respuesta no sirve (%s) — pido otra", crm_conv_id, motivo)
-        if final_text and final_text.strip():
-            messages.append({"role": "assistant", "content": final_text})
+        # No agregamos el borrador rechazado como mensaje `assistant`: modelos
+        # como Gemini en OpenRouter mueven `system` arriba y rechazan terminar
+        # en un turno `assistant` (HTTP 400 "does not support assistant prefill").
         messages.append({"role": "system", "content": _correccion(final_text, motivo)})
         try:
             final_text = await _tool_loop(ctx, messages, runtime)
@@ -704,6 +710,10 @@ async def _responder(
                 segundo = "volvió a decir que mandó un documento que no mandó"
             elif _respuesta_no_enviada(final_text, runtime):
                 segundo = "volvió a decir que mandó los datos de una respuesta rápida que no salió"
+            elif _catalogo_pdf_no_enviado(final_text, runtime):
+                segundo = "volvió a decir que mandó el catálogo en PDF sin haberlo enviado"
+            elif _catalogo_ficha_no_enviada(final_text, runtime):
+                segundo = "volvió a decir que mandó una ficha o foto del catálogo sin haberla enviado"
         if segundo is not None:
             logger.error(
                 "turno %s: tampoco la segunda sirve (%s) — acuse y traspaso a una persona",
@@ -997,6 +1007,20 @@ def _motivo_candado(texto: str | None, runtime: Any, conocido: str) -> str | Non
             "que se los mandaste: contesta con texto o pasa a una persona si "
             "necesita esos datos"
         )
+    if _catalogo_pdf_no_enviado(texto, runtime):
+        return (
+            "decía que le enviaste el catálogo en PDF, pero no hay ningún envío de PDF "
+            "confirmado en este turno. Si este canal admite PDFs, llama enviar_catalogo_pdf "
+            "AHORA y confirma solo si devuelve ok=true; si falló o el canal no admite PDFs, "
+            "no digas que salió el PDF y comparte el enlace web oficial"
+        )
+    if _catalogo_ficha_no_enviada(texto, runtime):
+        return (
+            "decía que le enviaste la foto o ficha de un elemento del catálogo, pero no "
+            "hay ningún envío de ficha con imagen confirmado en este turno. Si este canal "
+            "admite imágenes, llama enviar_ficha_catalogo AHORA y confirma solo si devuelve "
+            "ok=true; si no tiene foto o no salió, comparte los datos y el enlace web oficial"
+        )
     ajenos = enlaces_ajenos(texto, conocido)
     if ajenos:
         return (
@@ -1016,10 +1040,19 @@ def _documento_no_enviado(texto: str | None, runtime: Any) -> bool:
         return False
     if getattr(runtime, "documentos_enviados", None):
         return False
-    # Si salió una respuesta rápida (259), «te lo mandé» o «las formas de pago»
-    # pueden ser ella: solo cuenta la frase que nombra un archivo.
+    # Coordinación por oración: si en este turno salió un catálogo PDF o una
+    # ficha confirmada, se eximen únicamente las oraciones de ese envío, sin
+    # dejar pasar otra oración que afirme un documento no enviado.
+    otro_envio = bool(
+        getattr(runtime, "respuestas_enviadas", None)
+        or getattr(runtime, "catalogo_fichas_enviadas", None)
+        or getattr(runtime, "catalogo_pdfs_enviados", None)
+    )
     return afirma_documento_enviado(
-        texto, solo_archivos=bool(getattr(runtime, "respuestas_enviadas", None))
+        texto,
+        solo_archivos=otro_envio,
+        ignorar_catalogo_pdf=bool(getattr(runtime, "catalogo_pdfs_enviados", None)),
+        ignorar_catalogo_ficha=bool(getattr(runtime, "catalogo_fichas_enviadas", None)),
     )
 
 
@@ -1033,10 +1066,44 @@ def _respuesta_no_enviada(texto: str | None, runtime: Any) -> bool:
         return False
     if getattr(runtime, "respuestas_enviadas", None):
         return False
-    # Si salió un documento, «te lo mandé» puede ser él: solo cuenta la frase
-    # que nombra los datos.
-    return afirma_respuesta_enviada(
-        texto, generico=not getattr(runtime, "documentos_enviados", None)
+    # Si salió un documento o un recurso de catálogo, «te lo mandé» puede ser él.
+    otro_envio = bool(
+        getattr(runtime, "documentos_enviados", None)
+        or getattr(runtime, "catalogo_fichas_enviadas", None)
+        or getattr(runtime, "catalogo_pdfs_enviados", None)
+    )
+    return afirma_respuesta_enviada(texto, generico=not otro_envio)
+
+
+def _catalogo_pdf_no_enviado(texto: str | None, runtime: Any) -> bool:
+    """Catálogo Fase 2 — afirma envío de PDF sin confirmación 2xx de `enviar_catalogo_pdf`."""
+    if not getattr(runtime, "catalogo", None):
+        return False
+    if getattr(runtime, "catalogo_pdfs_enviados", None):
+        return False
+    # Si en este turno sí salió un documento del negocio (`enviar_documento`),
+    # solo exigir verificación cuando la frase nombra explícitamente el catálogo.
+    return afirma_catalogo_pdf_enviado(
+        texto,
+        solo_explicito_catalogo=bool(getattr(runtime, "documentos_enviados", None)),
+    )
+
+
+def _catalogo_ficha_no_enviada(texto: str | None, runtime: Any) -> bool:
+    """Catálogo Fase 2 — afirma envío de foto/ficha sin confirmación 2xx de `enviar_ficha_catalogo`."""
+    if not getattr(runtime, "catalogo", None):
+        return False
+    if getattr(runtime, "catalogo_fichas_enviadas", None):
+        return False
+    qr_enviadas = set(getattr(runtime, "respuestas_enviadas", None) or [])
+    qr_con_imagen = any(
+        isinstance(r, dict) and r.get("id") in qr_enviadas and r.get("hasImage") is True
+        for r in (getattr(runtime, "respuestas", None) or [])
+    )
+    return afirma_catalogo_ficha_enviada(
+        texto,
+        solo_explicito_catalogo=bool(getattr(runtime, "documentos_enviados", None)),
+        ignorar_imagen_generica=qr_con_imagen,
     )
 
 
@@ -1125,21 +1192,24 @@ async def _tool_loop(
             messages,
             # vocerocrm-cloud 308: sin campos de ficha, `con_campos_de_ficha`
             # devuelve el catálogo tal cual.
-            tools=con_campos_de_ficha(con_enviar_respuesta_rapida(con_enviar_documento(con_consultar_fuente(
-                solo_encendidas(
-                    con_mover_etapa(
-                        tool_schemas(
-                            ctx.agenda_enabled,
-                            bool(getattr(ctx.crm, "supports_agenda_v2", False)),
-                            bool(getattr(ctx.crm, "supports_coordination", False)),
+            tools=con_catalogo(
+                con_campos_de_ficha(con_enviar_respuesta_rapida(con_enviar_documento(con_consultar_fuente(
+                    solo_encendidas(
+                        con_mover_etapa(
+                            tool_schemas(
+                                ctx.agenda_enabled,
+                                bool(getattr(ctx.crm, "supports_agenda_v2", False)),
+                                bool(getattr(ctx.crm, "supports_coordination", False)),
+                            ),
+                            getattr(runtime, "etapas", []),
                         ),
-                        getattr(runtime, "etapas", []),
+                        getattr(runtime, "_profile", None),
                     ),
-                    getattr(runtime, "_profile", None),
-                ),
-                getattr(runtime, "fuentes", []),
-            ), getattr(runtime, "documentos", [])), getattr(runtime, "respuestas", [])),
-                getattr(runtime, "campos_ficha", [])),
+                    getattr(runtime, "fuentes", []),
+                ), getattr(runtime, "documentos", [])), getattr(runtime, "respuestas", [])),
+                    getattr(runtime, "campos_ficha", [])),
+                getattr(runtime, "catalogo", None),
+            ),
         )
         if not reply.tool_calls:
             # Turno de puro texto. Vacío es "" (el modelo no escribió nada);

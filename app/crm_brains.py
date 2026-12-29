@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -51,6 +52,11 @@ TIEMPO_DE_DOCUMENTO = 30.0
 TIEMPO_DE_RESPUESTA_RAPIDA = 30.0
 # La ruta del contrato §2.9, fijada en la prueba gemela de los dos repos.
 RUTA_RESPUESTA_RAPIDA = "/api/brains/respuestas-rapidas/enviar"
+# Catálogo Fase 2: consultas rápidas (5 s) y envíos con subida/PDF (30 s).
+TIEMPO_CATALOGO_BUSQUEDA = 5.0
+TIEMPO_CATALOGO_ENVIO = 30.0
+RUTA_CATALOGO = "/api/brains/catalog"
+RUTA_CATALOGO_SHARE = "/api/brains/catalog/share"
 
 # vocerocrm-cloud 237: el CRM sabe rechazar la respuesta de un turno que el
 # cliente dejó atrás (escribió otra vez mientras Nea pensaba). Lo anuncia en
@@ -242,6 +248,93 @@ class BrainsCrmClient(CrmClient):
             raise CrmConflict(_conflict_code(response) or f"http_{response.status_code}")
         if not response.is_success:
             raise CrmError(f"respuesta rápida {quick_reply_id}: HTTP {response.status_code}")
+        return _payload(response)
+
+    async def buscar_catalogo(
+        self,
+        *,
+        q: str | None = None,
+        category_ids: list[str] | None = None,
+        kind: str | None = None,
+        max_price_cents: int | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """Catálogo Fase 2 — `GET /api/brains/catalog` (solo lectura)."""
+        params: dict[str, Any] = {}
+        if q:
+            params["q"] = q
+        if category_ids:
+            params["categoryIds"] = ",".join(category_ids)
+        if kind in ("product", "service"):
+            params["kind"] = kind
+        if max_price_cents is not None and max_price_cents >= 0:
+            params["maxPriceCents"] = str(int(max_price_cents))
+        if limit is not None:
+            params["limit"] = str(int(limit))
+        response = await self._request(
+            "GET",
+            RUTA_CATALOGO,
+            params=params,
+            timeout=TIEMPO_CATALOGO_BUSQUEDA,
+        )
+        if response.status_code != 200:
+            raise CrmError(f"catalogo buscar: HTTP {response.status_code}")
+        return _payload(response)
+
+    async def ver_producto_catalogo(self, item_id: str) -> dict[str, Any]:
+        """Catálogo Fase 2 — `GET /api/brains/catalog/{id}` (solo lectura)."""
+        safe_id = quote(item_id.strip(), safe="")
+        response = await self._request(
+            "GET",
+            f"{RUTA_CATALOGO}/{safe_id}",
+            timeout=TIEMPO_CATALOGO_BUSQUEDA,
+        )
+        if response.status_code == 404:
+            raise CrmConflict(_conflict_code(response) or "item_not_found", _payload(response))
+        if response.status_code != 200:
+            raise CrmError(f"catalogo detalle {item_id}: HTTP {response.status_code}")
+        return _payload(response)
+
+    async def compartir_catalogo(
+        self,
+        conversation_id: str,
+        *,
+        kind: str,
+        item_id: str | None = None,
+        category_ids: list[str] | None = None,
+        reenviar: bool = False,
+    ) -> dict[str, Any]:
+        """Catálogo Fase 2 — `POST /api/brains/catalog/share`.
+
+        Envía una ficha con imagen (`kind="item"`) o un catálogo PDF editorial
+        (`kind="pdf"`) de forma atómica e idempotente por `dispatchId`.
+        """
+        cuerpo: dict[str, Any] = {
+            "dispatchId": self.despacho_de(conversation_id),
+            "conversationId": conversation_id,
+            "kind": kind,
+        }
+        if kind == "item" and item_id:
+            cuerpo["itemId"] = item_id
+        elif kind == "pdf" and category_ids:
+            cuerpo["categoryIds"] = list(category_ids)
+        if reenviar:
+            cuerpo["reenviar"] = True
+        if self.supports_superado:
+            cuerpo["dropIfSuperseded"] = True
+        response = await self._request(
+            "POST",
+            RUTA_CATALOGO_SHARE,
+            json=cuerpo,
+            timeout=TIEMPO_CATALOGO_ENVIO,
+        )
+        if response.status_code in (404, 409, 422, 429):
+            raise CrmConflict(
+                _conflict_code(response) or f"http_{response.status_code}",
+                _payload(response),
+            )
+        if not response.is_success:
+            raise CrmError(f"catalogo share ({kind}): HTTP {response.status_code}")
         return _payload(response)
 
     async def list_bookings(self, conversation_id: str) -> list[dict[str, Any]]:

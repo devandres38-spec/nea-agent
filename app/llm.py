@@ -366,7 +366,7 @@ class OpenAiLlm:
         last_error: Exception | None = None
         for attempt in range(self.RETRIES + 1):
             try:
-                kwargs: dict[str, Any] = {}
+                kwargs: dict[str, Any] = {"max_tokens": 1024}
                 if tools:
                     kwargs["tools"] = tools
                     kwargs["tool_choice"] = "auto"

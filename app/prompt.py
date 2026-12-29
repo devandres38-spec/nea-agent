@@ -21,6 +21,7 @@ from app.profile import BusinessProfile
 from app.state import Conversation, OfferedSlot
 from app.tools import (
     campos_ficha_del_contexto,
+    catalogo_del_contexto,
     documentos_del_contexto,
     etapas_siguientes,
     fuentes_del_contexto,
@@ -454,6 +455,62 @@ def _lineas_respuestas_rapidas(context: dict | None) -> list[str]:
     ]
 
 
+def _lineas_catalogo(context: dict | None) -> list[str]:
+    """Catálogo Fase 2 — guía conversacional sobre el catálogo publicado del tenant.
+
+    Sin `context.catalog` (borrador o sin ítems visibles) devuelve `[]` para
+    mantener el prompt idéntico byte a byte para los demás negocios.
+    """
+    catalogo = catalogo_del_contexto(context)
+    if not catalogo:
+        return []
+
+    cats = [c["name"] for c in catalogo.get("categories") or []]
+    if catalogo.get("hasUncategorized"):
+        cats.append("Sin categoría")
+    cats_txt = ", ".join(cats) if cats else "general"
+    moneda = catalogo.get("currency", "COP")
+    public_url = catalogo["publicUrl"]
+
+    partes: list[str] = [
+        f"- CATÁLOGO DEL NEGOCIO (única fuente de verdad para productos, servicios y precios en {moneda}; "
+        f"enlace público: {public_url}; categorías en orden: {cats_txt}).",
+        "  Antes de dar precios, opciones o detalles de productos/servicios, llama `buscar_catalogo` "
+        "(y `ver_producto_catalogo` si necesitas la descripción completa). Nunca inventes precios, "
+        "características, disponibilidad ni enlaces: comparte siempre el enlace oficial (`publicUrl`, "
+        "`filteredUrl` o `url` del ítem) tal cual.",
+    ]
+
+    can_img = bool(catalogo.get("supportsImages"))
+    can_pdf = bool(catalogo.get("supportsDocuments"))
+    if can_img:
+        partes.append(
+            "  Si el cliente pide ver un producto/servicio o su ficha con imagen, llama primero "
+            "`enviar_ficha_catalogo` antes de escribir; confirma el envío únicamente si devuelve ok=true "
+            "(si no tiene foto o falla, comparte los datos y su enlace web sin afirmar que salió una imagen)."
+        )
+    if can_pdf:
+        partes.append(
+            "  Si el cliente pide el catálogo en PDF o descargable (completo o de categorías concretas), "
+            "llama primero `enviar_catalogo_pdf` antes de escribir; confirma el envío únicamente si "
+            "devuelve ok=true (si ya salió recientemente, dile que lo tiene arriba; solo si pide reenvío, "
+            "usa `reenviar=true`)."
+        )
+    if not can_img or not can_pdf:
+        if not can_img and not can_pdf:
+            faltantes, no_afirmes = "imágenes ni PDFs", "archivos ni fotos"
+        elif not can_img:
+            faltantes, no_afirmes = "imágenes", "fotos"
+        else:
+            faltantes, no_afirmes = "PDFs", "archivos PDF"
+        partes.append(
+            f"  Por este canal no es posible enviar {faltantes} del catálogo: no afirmes que salieron "
+            f"{no_afirmes}; comparte el enlace web oficial correspondiente (`publicUrl`, `filteredUrl` o `url`)."
+        )
+
+    return partes
+
+
 def _lineas_campos_de_ficha(context: dict | None, profile: BusinessProfile) -> list[str]:
     """vocerocrm-cloud 308 — los campos de ficha que definió el negocio.
 
@@ -702,6 +759,7 @@ def build_system_prompt(
     lines.extend(_lineas_fuentes(context))
     lines.extend(_lineas_documentos(context))
     lines.extend(_lineas_respuestas_rapidas(context))
+    lines.extend(_lineas_catalogo(context))
 
     contact = (context or {}).get("contact") or {}
     lead = (context or {}).get("lead") or {}
