@@ -30,7 +30,7 @@ _MESES = (
 _NOMBRA_UN_DIA = re.compile(
     r"\b(?:"
     rf"{_DIAS}|{_MESES}"
-    r"|hoy|pasado manana|semana|finde|quincena"
+    r"|hoy|pasado manana|semana|finde|quincena|festivo|puente"
     # Pedir OTRO día también es nombrar uno: el modelo elige cuál consultar.
     r"|otro dia|otra fecha|otros dias|mas adelante|despues"
     r"|siguiente|proxim[oa]s?"

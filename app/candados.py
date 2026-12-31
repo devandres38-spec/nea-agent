@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from urllib.parse import urlsplit
 
 
 def _plano(texto: str) -> str:
@@ -50,20 +51,20 @@ _PROMESA = tuple(
     for p in (
         # «le pido / le aviso / le paso / se lo comento al equipo»
         rf"\b(?:le|les|se l[oa]s?|se los|ya le|ya les)\s+(?:pido|pedi|aviso|avise|paso|pase|comento|comente|mando|digo|dije|confirmo)\b[^.!?]{{0,40}}\b(?:al|a la|a mi|a nuestro|con el|con la)\s+{_EQUIPO}",
-        # «te paso con el equipo / con una persona», «déjame pasarte con…»
-        rf"\b(?:te|lo|la)\s+(?:paso|comunico|canalizo|transfiero|conecto)\s+con\s+(?:el |la |un |una |mi |nuestro |nuestra )?{_EQUIPO}",
-        rf"\bdejame\s+pasarte\s+con\b",
+        # «te paso con el equipo / con una persona», «déjame pasarte / déjeme pasarlo con…»
+        rf"\b(?:te|le|lo|la)\s+(?:paso|comunico|canalizo|transfiero|conecto)\s+con\s+(?:el |la |un |una |mi |nuestro |nuestra )?{_EQUIPO}",
+        rf"\b(?:dejame\s+pasarte|dejeme\s+pasar(?:lo|la|le)|dejeme\s+comunicar(?:lo|la|le))\s+con\b",
         # «se los paso al equipo», «se las confirmo al equipo»
-        rf"\b(?:se|te)\s+l[oa]s?\s+(?:paso|confirmo|mando)\s+al\s+{_EQUIPO}",
-        # «en un momento te escriben», «te escriben por aquí»
-        r"\b(?:en un momento|en breve|enseguida|ahorita|en unos minutos|al rato)\s+te\s+(?:escribe|escriben|contacta|contactan|atiende|atienden|responde|responden|llama|llaman)\b",
-        r"\bte\s+(?:escribe|escriben|contacta|contactan|responde|responden)\s+por\s+(?:aqui|este chat|aca|whatsapp)\b",
+        rf"\b(?:se|te|le)\s+l[oa]s?\s+(?:paso|confirmo|mando)\s+al\s+{_EQUIPO}",
+        # «en un momento te/le escriben», «te/le escriben por aquí»
+        r"\b(?:en un momento|en breve|enseguida|ahorita|en unos minutos|al rato)\s+(?:te|le)\s+(?:escribe|escriben|contacta|contactan|atiende|atienden|responde|responden|llama|llaman)\b",
+        r"\b(?:te|le)\s+(?:escribe|escriben|contacta|contactan|responde|responden)\s+por\s+(?:aqui|este chat|aca|whatsapp)\b",
     )
 )
 # Una oferta o una condición no es una promesa: «¿quieres que te pase con el
 # equipo?», «si prefieres depósito, te paso con el equipo».
 _NO_ES_PROMESA = re.compile(
-    r"^(?:y\s+|pero\s+)?(?:si\b|cuando\b|en cuanto\b|quieres que|te gustaria|prefieres|puedo\b|podria|te late)"
+    r"^(?:y\s+|pero\s+)?(?:si\b|cuando\b|en cuanto\b|quieres que|quiere que|desea que|te gustaria|le gustaria|le parece|prefieres|prefiere|puedo\b|podria|te late)"
 )
 
 
@@ -85,7 +86,7 @@ _AGENDADO = tuple(
     re.compile(p)
     for p in (
         r"\b(?:tu|la|su)\s+(?:cita|reservacion|reserva|sesion|llamada)\s+(?:ya\s+)?(?:quedo|esta|queda)\s+(?:agendad|confirmad|apartad|reservad|registrad)[ao]",
-        r"\bya\s+(?:te\s+|la\s+|lo\s+)?(?:agende|reserve|aparte|registre)\b",
+        r"\bya\s+(?:te\s+|le\s+|la\s+|lo\s+)?(?:agende|reserve|aparte|registre)\b",
         r"\bquedo\s+(?:agendad|confirmad|reservad)[ao]\s+(?:tu|la|para)\b",
     )
 )
@@ -105,45 +106,69 @@ _ARCHIVO = r"(?:folleto|pdf|documento|archivo|itinerario|brochure|ficha tecnica|
 _ENVIO = tuple(
     re.compile(p)
     for p in (
-        # «te mandé / te acabo de enviar / te compartí el folleto»
-        rf"\bte\s+(?:acabo\s+de\s+)?(?:mande|envie|comparti|adjunte|pase|reenvie|mandar|enviar|compartir|mando|envio|comparto|adjunto|reenvio)\b[^.!?]{{0,40}}\b{_ARCHIVO}",
-        # «ahí te va el folleto», «aquí te dejo el PDF»
-        rf"\b(?:ahi|aqui|alli|aca)\s+(?:te\s+)?(?:va|van|mando|envio|dejo|comparto)\b[^.!?]{{0,40}}\b{_ARCHIVO}",
-        # «te lo mandé», «te la acabo de enviar» (el folleto ya nombrado)
-        r"\bte\s+(?:lo|la|los|las)\s+(?:acabo\s+de\s+)?(?:mande|envie|reenvie|comparti|mandar|enviar)\b",
+        # «te/le mandé / acabo de enviar / compartí el folleto»
+        rf"\b(?:te|le)\s+(?:acabo\s+de\s+)?(?:mande|envie|comparti|adjunte|pase|reenvie|mandar|enviar|compartir|mando|envio|comparto|adjunto|reenvio)\b[^.!?]{{0,40}}\b{_ARCHIVO}",
+        # «ahí te/le va el folleto», «aquí te/le dejo el PDF»
+        rf"\b(?:ahi|aqui|alli|aca)\s+(?:(?:te|le)\s+)?(?:va|van|mando|envio|dejo|comparto)\b[^.!?]{{0,40}}\b{_ARCHIVO}",
+        # «te/se lo mandé», «te/se la acabo de enviar» (el folleto ya nombrado)
+        r"\b(?:te|se)\s+(?:lo|la|los|las)\s+(?:acabo\s+de\s+)?(?:mande|envie|reenvie|comparti|mandar|enviar)\b",
     )
 )
 # Hablar de un envío que YA ocurrió en la conversación no es afirmar uno
 # nuevo: «el folleto que te mandé cubre diciembre», «lo tienes arriba».
 _ENVIO_PREVIO = re.compile(
-    r"\bque\s+te\s+(?:mande|envie|comparti|pase|reenvie)\b|\b(?:arriba|antes|ayer|hace rato|mas arriba)\b|\bya\s+(?:lo|la)\s+tienes\b"
+    r"\bque\s+(?:te|le)\s+(?:mande|envie|comparti|pase|reenvie)\b|\b(?:arriba|antes|ayer|hace rato|mas arriba)\b|\bya\s+(?:lo|la)\s+(?:tienes|tiene)\b"
 )
 
 
 # Solo los que nombran un archivo: sin «formas de pago» ni «te lo mandé», que
 # también describen una respuesta rápida que sí salió en el turno (259).
 _SOLO_ARCHIVO = r"(?:folleto|pdf|documento|archivo|itinerario|brochure|ficha tecnica|lista de precios)"
+_DOC_DISTINTO_PDF = re.compile(
+    r"\b(?:folleto|brochure|itinerario|ficha tecnica|lista de precios)\b"
+)
 _ENVIO_DE_ARCHIVO = tuple(
     re.compile(p.pattern.replace(_ARCHIVO, _SOLO_ARCHIVO)) for p in _ENVIO[:2]
 )
 
 
-def afirma_documento_enviado(texto: str | None, solo_archivos: bool = False) -> bool:
+def afirma_documento_enviado(
+    texto: str | None,
+    solo_archivos: bool = False,
+    *,
+    ignorar_catalogo_pdf: bool = False,
+    ignorar_catalogo_ficha: bool = False,
+    ignorar_cotizacion_pdf: bool = False,
+) -> bool:
     """¿La respuesta dice que le acaba de mandar un archivo al cliente?
 
     Sirve para atrapar el caso real del 1-dic-2026 (un negocio de excursiones): «te mandé el
     folleto con todos los detalles» sin haber llamado `enviar_documento`. El
     cliente se queda buscando un PDF que nunca llegó.
 
-    `solo_archivos`: en el turno sí salió una respuesta rápida (259), y «te lo
-    mandé» o «te mandé las formas de pago» pueden hablar de ella. Entonces solo
-    cuenta la frase que nombra un archivo.
+    `solo_archivos`: en el turno sí salió una respuesta rápida (259) o un recurso
+    de catálogo/cotización, y «te lo mandé» o «te mandé las formas de pago» pueden
+    hablar de él. Entonces solo cuenta la frase que nombra un archivo.
+
+    `ignorar_catalogo_pdf` / `ignorar_catalogo_ficha` / `ignorar_cotizacion_pdf`:
+    eximen por oración los envíos ya confirmados en este turno, sin eximir otras
+    oraciones del mismo mensaje que afirmen un documento no enviado.
     """
     if not texto:
         return False
     patrones = _ENVIO_DE_ARCHIVO if solo_archivos else _ENVIO
-    for oracion in _oraciones(_plano(texto)):
+    for oracion in _oraciones_con_urls(_plano(texto)):
         if oracion.rstrip().endswith("?") or _ENVIO_PREVIO.search(oracion):
+            continue
+        if ignorar_catalogo_pdf and _oracion_afirma_catalogo_pdf(oracion, solo_explicito_catalogo=True):
+            continue
+        if ignorar_catalogo_ficha and _oracion_afirma_catalogo_ficha(oracion, tiene_url_en_mensaje=False):
+            continue
+        if (
+            ignorar_cotizacion_pdf
+            and not _DOC_DISTINTO_PDF.search(oracion)
+            and _oracion_afirma_cotizacion_pdf(oracion, solo_explicito_cotizacion=False)
+        ):
             continue
         if any(p.search(oracion) for p in patrones):
             return True
@@ -156,25 +181,25 @@ def afirma_documento_enviado(texto: str | None, solo_archivos: bool = False) -> 
 # «Los datos de tu cita» no es esto.
 _DATOS = (
     r"(?:datos(?!\s+de\s+(?:tu|su|la)\s+(?:cita|reserva|sesion))"
-    r"|(?:numero\s+de\s+)?cuenta|clabe|cbu|alias|tarjeta para (?:depositar|pagar)"
-    r"|info(?:rmacion)?\s+(?:de|para)\s+(?:pago|pagar|transferir|depositar|la transferencia|el deposito)"
-    r"|respuesta)"
+    r"|(?:numero\s+de\s+)?cuenta|clabe|cbu|alias|nequi|daviplata|pse|bre-?b|llave|bancolombia|efecty|qr|link\s+de\s+pago|tarjeta para (?:depositar|pagar|consignar)"
+    r"|info(?:rmacion)?\s+(?:de|para)\s+(?:pago|pagar|transferir|depositar|consignar|la transferencia|el deposito|la consignacion)"
+    r"|consignacion|respuesta)"
 )
 _ENVIO_DE_DATOS = tuple(
     re.compile(p)
     for p in (
-        # «te mandé los datos», «te compartí la cuenta», «te acabo de enviar la CLABE»
-        rf"\bte\s+(?:acabo\s+de\s+)?(?:mande|envie|comparti|pase|reenvie|mandar|enviar|compartir|pasar|mando|envio|comparto|paso|reenvio)\b"
+        # «te/le mandé los datos», «te/le compartí la cuenta», «te/le acabo de enviar el Nequi»
+        rf"\b(?:te|le)\s+(?:acabo\s+de\s+)?(?:mande|envie|comparti|pase|reenvie|mandar|enviar|compartir|pasar|mando|envio|comparto|paso|reenvio)\b"
         # «te paso con el equipo / a una persona que te dé la cuenta» es un traspaso
         r"(?!\s+(?:con|al|a\s+(?:una|un|alguien|el|la|nuestr[oa]))\b)"
         rf"[^.!?]{{0,40}}\b{_DATOS}",
-        # «ahí te van los datos de la cuenta», «aquí tienes la cuenta»
-        rf"\b(?:ahi|aqui|alli|aca)\s+(?:te\s+)?(?:va|van|mando|envio|dejo|comparto|paso|tienes)\b[^.!?]{{0,40}}\b{_DATOS}",
+        # «ahí te/le van los datos de la cuenta», «aquí tienes/tiene la cuenta»
+        rf"\b(?:ahi|aqui|alli|aca)\s+(?:(?:te|le)\s+)?(?:va|van|mando|envio|dejo|comparto|paso|tienes|tiene)\b[^.!?]{{0,40}}\b{_DATOS}",
     )
 )
-# «te los mandé», «te la acabo de enviar» (los datos ya nombrados)
+# «te/se los mandé», «te/se la acabo de enviar» (los datos ya nombrados)
 _ENVIO_GENERICO = re.compile(
-    r"\bte\s+(?:lo|la|los|las)\s+(?:acabo\s+de\s+)?(?:mande|envie|reenvie|comparti|mandar|enviar)\b"
+    r"\b(?:te|se)\s+(?:lo|la|los|las)\s+(?:acabo\s+de\s+)?(?:mande|envie|reenvie|comparti|mandar|enviar)\b"
 )
 
 
@@ -199,16 +224,283 @@ def afirma_respuesta_enviada(texto: str | None, generico: bool = True) -> bool:
     return False
 
 
+# --- Catálogo Fase 2: confirmación verificada por recurso (PDF vs ficha/foto) ---
+
+def _oraciones_con_urls(texto: str) -> list[str]:
+    """Parte en oraciones preservando URLs (incluyendo `www.`) intactas."""
+    urls: list[str] = []
+
+    def _mask(match: re.Match[str]) -> str:
+        idx = len(urls)
+        urls.append(match.group(0))
+        return f"__URLTOKEN{idx}__"
+
+    enmascarado = _URL.sub(_mask, texto)
+    out: list[str] = []
+    for oracion in _oraciones(enmascarado):
+        for idx, url in enumerate(urls):
+            oracion = oracion.replace(f"__URLTOKEN{idx}__", url)
+        out.append(oracion)
+    return out
+
+
+_NEGACION_CATALOGO = re.compile(
+    r"\b(?:no|tampoco|sin|nunca)\s+(?:te|le|se|pude|puedo|logre|salio|he)\b"
+    r"|\bno\s+(?:salio|llego|se\s+envio|quedo\s+enviad[oa]|pude\s+enviar)\b"
+)
+_OFERTA_CONDICIONAL_CATALOGO = re.compile(
+    r"^(?:y\s+|pero\s+)?(?:si\b|cuando\b|en cuanto\b|quieres que|quiere que|desea que|te gustaria|le gustaria|puedo\b|podria\b)"
+)
+
+_CATALOGO_VERBO = (
+    r"(?:"
+    r"\b(?:te|le|se)\s+(?:(?:lo|la|los|las)\s+)?(?:acabo\s+de\s+)?(?:mande|envie|comparti|adjunte|pase|reenvie|deje|dejo"
+    r"|mandar|enviar|compartir|mando|envio|comparto|adjunto|reenvio)\b"
+    r"|\bacabo\s+de\s+(?:enviarte|mandarte|compartirte|pasarte|adjuntarte|reenviarte"
+    r"|enviarle|mandarle|compartirle|pasarle|adjuntarle|reenviarle)\b"
+    r"|\b(?:te|le)\s+(?:(?:lo|la|los|las)\s+)?he\s+(?:enviado|mandado|compartido|adjuntado|pasado|reenviado)\b"
+    r"|\b(?:ya\s+)?(?:quedo|esta)\s+(?:enviad|mandad|compartid|adjuntad)[oa]\b"
+    r"|\b(?:ya\s+)?se\s+(?:envio|mando|compartio|adjunto)\b"
+    r"|\bya\s+(?:te|le)\s+(?:(?:lo|la|los|las)\s+)?(?:llego|envie|mande|comparti|salio)\b"
+    r"|\b(?:ahi|aqui|alli|aca)\s+(?:(?:te|le)\s+)?(?:(?:lo|la|los|las)\s+)?(?:va|van|mando|envio|dejo|deje|comparto|tienes|tiene)\b"
+    r")"
+)
+_CATALOGO_ADJUNTO_VERBO = (
+    r"(?:\b(?:te|le)\s+(?:(?:lo|la|los|las)\s+)?(?:acabo\s+de\s+)?(?:adjunte|adjunto)\b"
+    r"|\bacabo\s+de\s+adjuntar(?:te|le)\b"
+    r"|\b(?:te|le)\s+(?:(?:lo|la|los|las)\s+)?he\s+adjuntado\b"
+    r"|\b(?:ya\s+)?(?:quedo|esta)\s+adjuntad[oa]\b"
+    r"|\b(?:ya\s+)?se\s+adjunto\b)"
+)
+
+_CATALOGO_PDF_EXPLICITO = (
+    r"(?:catalogo\s+(?:(?:en|de)\s+)?(?:[^.!?]{0,25}\s+)?(?:en\s+)?pdf"
+    r"|pdf\s+del\s+catalogo"
+    r"|catalogo\s+descargable"
+    r"|(?:documento|archivo)\s+del\s+catalogo)"
+)
+_CATALOGO_PDF_OBJ = rf"(?:{_CATALOGO_PDF_EXPLICITO}|pdf)"
+
+_ENVIO_CATALOGO_PDF_EXPLICITO = (
+    re.compile(rf"{_CATALOGO_VERBO}[^.!?]{{0,45}}\b{_CATALOGO_PDF_EXPLICITO}\b"),
+    re.compile(rf"{_CATALOGO_ADJUNTO_VERBO}[^.!?]{{0,35}}\bcatalogo\b"),
+)
+_ENVIO_CATALOGO_PDF = (
+    re.compile(rf"{_CATALOGO_VERBO}[^.!?]{{0,45}}\b{_CATALOGO_PDF_OBJ}\b"),
+    re.compile(rf"{_CATALOGO_ADJUNTO_VERBO}[^.!?]{{0,35}}\bcatalogo\b"),
+)
+
+_CATALOGO_FOTO_OBJ = (
+    r"(?:foto|fotografia|imagen|imagenes|portada)(?:\s+del?\s+(?:producto|servicio|tratamiento|catalogo))?"
+)
+_CATALOGO_FOTO_EXPLICITA = (
+    r"(?:(?:foto|fotografia|imagen|imagenes|portada)\s+(?:del?\s+(?:producto|servicio|tratamiento|catalogo)|con\s+precio)"
+    r"|ficha\s+con\s+(?:foto|imagen))"
+)
+_CATALOGO_FICHA_OBJ = (
+    r"ficha(?:\s+(?:(?:tecnica|completa)\s+)?(?:del?\s+[^.!?]{1,35}|con\s+(?:foto|imagen)))?"
+)
+_CATALOGO_FICHA_NO_TECNICA = (
+    r"ficha(?!\s+tecnica\b)(?:\s+(?:completa\s+)?(?:del?\s+[^.!?]{1,35}|con\s+(?:foto|imagen)))?"
+)
+
+_ENVIO_CATALOGO_FOTO = re.compile(rf"{_CATALOGO_VERBO}[^.!?]{{0,45}}\b{_CATALOGO_FOTO_OBJ}\b")
+_ENVIO_CATALOGO_FOTO_EXPLICITA = re.compile(
+    rf"{_CATALOGO_VERBO}[^.!?]{{0,45}}\b{_CATALOGO_FOTO_EXPLICITA}\b"
+)
+_ENVIO_CATALOGO_FICHA = re.compile(rf"{_CATALOGO_VERBO}[^.!?]{{0,45}}\b{_CATALOGO_FICHA_OBJ}\b")
+_ENVIO_CATALOGO_FICHA_NO_TECNICA = re.compile(
+    rf"{_CATALOGO_VERBO}[^.!?]{{0,45}}\b{_CATALOGO_FICHA_NO_TECNICA}\b"
+)
+
+
+def _saltar_oracion_catalogo(oracion: str) -> bool:
+    limpia = oracion.lstrip("¡¿ ")
+    return (
+        oracion.rstrip().endswith("?")
+        or bool(_ENVIO_PREVIO.search(oracion))
+        or bool(_NEGACION_CATALOGO.search(oracion))
+        or bool(_OFERTA_CONDICIONAL_CATALOGO.search(limpia))
+    )
+
+
+def _oracion_afirma_catalogo_pdf(oracion: str, *, solo_explicito_catalogo: bool = False) -> bool:
+    if _saltar_oracion_catalogo(oracion):
+        return False
+    patrones = _ENVIO_CATALOGO_PDF_EXPLICITO if solo_explicito_catalogo else _ENVIO_CATALOGO_PDF
+    return any(p.search(oracion) for p in patrones)
+
+
+def _oracion_afirma_catalogo_ficha(
+    oracion: str,
+    *,
+    tiene_url_en_mensaje: bool,
+    solo_explicito_catalogo: bool = False,
+    ignorar_imagen_generica: bool = False,
+) -> bool:
+    if _saltar_oracion_catalogo(oracion):
+        return False
+    patron_foto = _ENVIO_CATALOGO_FOTO_EXPLICITA if ignorar_imagen_generica else _ENVIO_CATALOGO_FOTO
+    if patron_foto.search(oracion):
+        return True
+    if not tiene_url_en_mensaje:
+        patron_ficha = _ENVIO_CATALOGO_FICHA_NO_TECNICA if solo_explicito_catalogo else _ENVIO_CATALOGO_FICHA
+        if patron_ficha.search(oracion):
+            return True
+    return False
+
+
+def afirma_catalogo_pdf_enviado(
+    texto: str | None, *, solo_explicito_catalogo: bool = False
+) -> bool:
+    """¿La respuesta afirma que acaba de enviar el catálogo en PDF?
+
+    Excluye preguntas, negaciones, ofertas condicionales, referencias a envíos
+    previos y comparticiones web sin mencionar PDF/archivo/adjunto.
+    """
+    if not texto:
+        return False
+    for oracion in _oraciones_con_urls(_plano(texto)):
+        if _oracion_afirma_catalogo_pdf(
+            oracion, solo_explicito_catalogo=solo_explicito_catalogo
+        ):
+            return True
+    return False
+
+
+def afirma_catalogo_ficha_enviada(
+    texto: str | None,
+    *,
+    solo_explicito_catalogo: bool = False,
+    ignorar_imagen_generica: bool = False,
+) -> bool:
+    """¿La respuesta afirma que acaba de enviar una foto o ficha del catálogo?
+
+    Si el mensaje incluye un enlace web (incluso en otra línea o `www.`),
+    mencionar «ficha» sin afirmar envío de foto/imagen se permite como
+    compartición web. Afirmar que se envió una foto/imagen siempre se valida
+    contra un envío real confirmado.
+    """
+    if not texto:
+        return False
+    tiene_url = bool(_URL.search(texto))
+    for oracion in _oraciones_con_urls(_plano(texto)):
+        if _oracion_afirma_catalogo_ficha(
+            oracion,
+            tiene_url_en_mensaje=tiene_url,
+            solo_explicito_catalogo=solo_explicito_catalogo,
+            ignorar_imagen_generica=ignorar_imagen_generica,
+        ):
+            return True
+    return False
+
+
+# --- Cotizaciones Fase 2: confirmación verificada de PDF y creación --------
+
+_COTIZACION_PDF_EXPLICITO = (
+    r"(?:cotizacion\s+(?:[^.!?]{0,35}\s+)?(?:en\s+)?pdf"
+    r"|pdf\s+de\s+(?:la|tu|su)\s+cotizacion"
+    r"|(?:documento|archivo)\s+de\s+(?:la|tu|su)\s+cotizacion"
+    r"|cotizacion\s+(?:adjunta|descargable))"
+)
+_COTIZACION_PDF_OBJ = rf"(?:{_COTIZACION_PDF_EXPLICITO}|pdf)"
+
+_ENVIO_COTIZACION_PDF_EXPLICITO = (
+    re.compile(rf"{_CATALOGO_VERBO}[^.!?]{{0,45}}\b{_COTIZACION_PDF_EXPLICITO}\b"),
+    re.compile(rf"{_CATALOGO_ADJUNTO_VERBO}[^.!?]{{0,35}}\bcotizacion\b"),
+)
+_ENVIO_COTIZACION_PDF = (
+    re.compile(rf"{_CATALOGO_VERBO}[^.!?]{{0,45}}\b{_COTIZACION_PDF_OBJ}\b"),
+    re.compile(rf"{_CATALOGO_ADJUNTO_VERBO}[^.!?]{{0,35}}\bcotizacion\b"),
+)
+
+_CREACION_COTIZACION = (
+    re.compile(
+        r"\b(?:(?:ya\s+)?(?:te|le)\s+(?:acabo\s+de\s+)?(?:genere|cree|emiti|elabore|prepare|arme"
+        r"|generar|crear|emitir|elaborar|preparar)"
+        r"|(?:ya\s+)?(?:cree|genere|emiti|elabore|prepare|arme)"
+        r"|(?:ya\s+)?se\s+(?:genero|creo|emitio|elaboro|preparo)"
+        r"|acabo\s+de\s+(?:generar|crear|emitir|elaborar|preparar)(?:te|le)?"
+        r"|(?:(?:te|le)\s+)?he\s+(?:generado|creado|emitido|elaborado|preparado))\b"
+        r"[^.!?]{0,35}\bcotizacion\b"
+    ),
+    re.compile(
+        r"\b(?:tu|la|su)\s+cotizacion\b[^.!?]{0,25}\b(?:ya\s+)?(?:quedo|fue)\s+"
+        r"(?:cread|generad|emitid|elaborad|registrad)[ao]\b"
+    ),
+)
+
+_REPORTE_COTIZACION_PREVIA = re.compile(
+    r"\bfue\s+(?:cread|generad|emitid|elaborad|registrad)[ao]\s+(?:el\s+\d|el\s+(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo)|ayer|hace)\b"
+    r"|\bque\s+(?:te|le|se)\s+(?:genere|cree|emiti|genero|creo|emitio)\b"
+    r"|\b(?:sigue\s+vigente|ya\s+figura|ya\s+esta\s+vigente|vencio\s+el)\b"
+)
+
+
+def _oracion_afirma_cotizacion_pdf(
+    oracion: str, *, solo_explicito_cotizacion: bool = False
+) -> bool:
+    if _saltar_oracion_catalogo(oracion):
+        return False
+    patrones = (
+        _ENVIO_COTIZACION_PDF_EXPLICITO
+        if solo_explicito_cotizacion
+        else _ENVIO_COTIZACION_PDF
+    )
+    return any(p.search(oracion) for p in patrones)
+
+
+def afirma_cotizacion_pdf_enviada(
+    texto: str | None, *, solo_explicito_cotizacion: bool = False
+) -> bool:
+    """¿La respuesta afirma que acaba de enviar una cotización en PDF?"""
+    if not texto:
+        return False
+    for oracion in _oraciones_con_urls(_plano(texto)):
+        if _oracion_afirma_cotizacion_pdf(
+            oracion, solo_explicito_cotizacion=solo_explicito_cotizacion
+        ):
+            return True
+    return False
+
+
+def afirma_cotizacion_creada(texto: str | None) -> bool:
+    """¿La respuesta afirma que acaba de crear/emitir una cotización nueva?
+
+    Excluye preguntas, negaciones, ofertas condicionales y referencias a
+    cotizaciones previas o reportes de estado existentes.
+    """
+    if not texto:
+        return False
+    for oracion in _oraciones_con_urls(_plano(texto)):
+        if _saltar_oracion_catalogo(oracion) or _REPORTE_COTIZACION_PREVIA.search(oracion):
+            continue
+        if any(p.search(oracion) for p in _CREACION_COTIZACION):
+            return True
+    return False
+
+
 # --- Enlaces inventados ---------------------------------------------------
 
 _URL = re.compile(r"(?:https?://|www\.)[^\s<>()\[\]{}\"'«»]+", re.I)
 
 
 def _norm_url(url: str) -> str:
-    u = url.lower().rstrip(".,;:!?…)»\"'")
-    u = re.sub(r"^https?://", "", u)
-    u = re.sub(r"^www\.", "", u)
-    return u.rstrip("/")
+    """Normaliza esquema, host (minúsculas y sin `www.`) y `/` final.
+
+    Preserva mayúsculas/minúsculas en ruta, query y fragmento para detectar
+    mutaciones en tokens públicos (como `/cotizacion/<token>`).
+    """
+    u = url.rstrip(".,;:!?…)»\"'")
+    has_scheme = bool(re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", u))
+    parsed = urlsplit(u if has_scheme else f"https://{u}")
+    host = parsed.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = parsed.path.rstrip("/")
+    query = f"?{parsed.query}" if parsed.query else ""
+    fragment = f"#{parsed.fragment}" if parsed.fragment else ""
+    return f"{host}{path}{query}{fragment}"
 
 
 def enlaces(texto: str | None) -> list[str]:

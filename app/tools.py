@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 import re
 from datetime import date, datetime, timezone
 from typing import Any
@@ -508,6 +509,462 @@ def con_enviar_respuesta_rapida(
     return schemas + [schema_enviar_respuesta_rapida(respuestas)] if respuestas else schemas
 
 
+# Catálogo Fase 2 — Herramientas atómicas sobre el catálogo publicado del tenant.
+# El CRM es la única fuente de verdad (precios, URLs, imágenes y PDFs). Sin
+# `context.catalog` (borrador o vacío), no se inyecta ninguna herramienta.
+MAX_CATALOGO_ENVIOS_POR_TURNO = 2
+
+
+def catalogo_del_contexto(context: Any) -> dict[str, Any] | None:
+    """`catalog` del contexto, validado y sanitizado, o `None` si no aplica."""
+    crudo = context.get("catalog") if isinstance(context, dict) else None
+    if not isinstance(crudo, dict):
+        return None
+    public_url = crudo.get("publicUrl")
+    if not isinstance(public_url, str):
+        return None
+    public_url = public_url.strip()
+    if (
+        not (public_url.startswith("https://") or public_url.startswith("http://"))
+        or any(ch.isspace() for ch in public_url)
+    ):
+        return None
+    total_items = crudo.get("totalItems")
+    if not isinstance(total_items, int) or isinstance(total_items, bool) or total_items <= 0:
+        return None
+
+    categorias: list[dict[str, str]] = []
+    vistas: set[str] = set()
+    for cat in crudo.get("categories") or []:
+        if not isinstance(cat, dict):
+            continue
+        cid, cname = cat.get("id"), cat.get("name")
+        if not (isinstance(cid, str) and cid.strip() and isinstance(cname, str) and cname.strip()):
+            continue
+        cid_clean = cid.strip()
+        if cid_clean in vistas:
+            continue
+        vistas.add(cid_clean)
+        categorias.append({"id": cid_clean, "name": _una_linea(cname, 80)})
+
+    # Capacidades independientes por tipo de adjunto (imágenes vs documentos).
+    if "supportsImages" in crudo or "supportsDocuments" in crudo:
+        supports_images = crudo.get("supportsImages") is True
+        supports_documents = crudo.get("supportsDocuments") is True
+    else:
+        fallback_media = crudo.get("supportsMedia") is True
+        supports_images = fallback_media
+        supports_documents = fallback_media
+
+    currency = _una_linea(crudo.get("currency"), 12) or "COP"
+    return {
+        "publicUrl": public_url,
+        "totalItems": total_items,
+        "currency": currency,
+        "supportsImages": supports_images,
+        "supportsDocuments": supports_documents,
+        "categories": categorias,
+        "hasUncategorized": crudo.get("hasUncategorized") is True,
+    }
+
+
+def _resumen_categorias_catalogo(catalogo: dict[str, Any]) -> str:
+    nombres = [c["name"] for c in catalogo.get("categories") or []]
+    if catalogo.get("hasUncategorized"):
+        nombres.append("Sin categoría (uncategorized)")
+    return ", ".join(nombres) if nombres else "sin categorías configuradas"
+
+
+def schema_buscar_catalogo(catalogo: dict[str, Any]) -> dict[str, Any]:
+    cats = _resumen_categorias_catalogo(catalogo)
+    moneda = catalogo.get("currency", "COP")
+    return {
+        "type": "function",
+        "function": {
+            "name": "buscar_catalogo",
+            "description": (
+                "Busca productos y servicios vigentes en el catálogo oficial del negocio "
+                "por palabra clave, categorías, tipo o presupuesto máximo. Úsala ANTES "
+                "de responder sobre precios, opciones o disponibilidad del catálogo: "
+                "devuelve precios exactos, resúmenes y enlaces oficiales (`publicUrl`, "
+                "`filteredUrl` y `url` por ítem). Nunca inventes productos ni precios. "
+                f"Categorías disponibles: {cats}."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "consulta": {
+                        "type": "string",
+                        "description": "Palabra clave del producto, servicio o necesidad del cliente",
+                    },
+                    "categorias": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Opcional: una o varias categorías (acepta nombre exacto o ID, "
+                            "y 'uncategorized' si hay elementos sin categoría)"
+                        ),
+                    },
+                    "tipo": {
+                        "type": "string",
+                        "enum": ["product", "service"],
+                        "description": "Opcional: 'product' para productos o 'service' para servicios",
+                    },
+                    "precio_max": {
+                        "type": "number",
+                        "description": (
+                            f"Opcional: presupuesto máximo en {moneda} (ej. 150000 para $ 150.000; "
+                            "el sistema convierte a centavos automáticamente)"
+                        ),
+                    },
+                    "limite": {
+                        "type": "integer",
+                        "description": "Opcional: máximo de resultados entre 1 y 12 (por defecto 8)",
+                    },
+                },
+            },
+        },
+    }
+
+
+def schema_ver_producto_catalogo(catalogo: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": "ver_producto_catalogo",
+            "description": (
+                "Consulta la descripción completa, precio exacto y enlace web de un "
+                "elemento concreto del catálogo usando su `item_id` devuelto por "
+                "`buscar_catalogo`. Úsala cuando necesites detalles que no aparecen en el resumen."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "item_id": {
+                        "type": "string",
+                        "description": "ID del producto o servicio (citm_...) obtenido de buscar_catalogo",
+                    },
+                },
+                "required": ["item_id"],
+            },
+        },
+    }
+
+
+def schema_enviar_ficha_catalogo(catalogo: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": "enviar_ficha_catalogo",
+            "description": (
+                "Envía por este canal la imagen de portada de un producto o servicio "
+                "del catálogo junto con su nombre, precio, resumen y enlace web oficial. "
+                "Llámala ANTES de escribir tu respuesta y solo cuando el cliente pida ver "
+                "un producto/servicio o su ficha. Confirma el envío únicamente si devuelve ok=true."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "item_id": {
+                        "type": "string",
+                        "description": "ID del elemento (citm_...) obtenido de buscar_catalogo",
+                    },
+                    "reenviar": {
+                        "type": "boolean",
+                        "description": (
+                            "true solo si el cliente pide explícitamente que se la vuelvas a enviar"
+                        ),
+                    },
+                },
+                "required": ["item_id"],
+            },
+        },
+    }
+
+
+def schema_enviar_catalogo_pdf(catalogo: dict[str, Any]) -> dict[str, Any]:
+    cats = _resumen_categorias_catalogo(catalogo)
+    return {
+        "type": "function",
+        "function": {
+            "name": "enviar_catalogo_pdf",
+            "description": (
+                "Genera bajo demanda y envía por este canal el catálogo del negocio en PDF "
+                "(completo o filtrado por categorías). Llámala ANTES de escribir tu respuesta "
+                "cuando el cliente pida el catálogo en PDF o descargable. Confirma el envío "
+                f"únicamente si devuelve ok=true. Categorías disponibles: {cats}."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "categorias": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Opcional: nombres o IDs de categorías a incluir en el PDF. "
+                            "Si se omite o va vacío, genera el catálogo completo."
+                        ),
+                    },
+                    "reenviar": {
+                        "type": "boolean",
+                        "description": (
+                            "true solo si el cliente pide explícitamente que se lo vuelvas a enviar"
+                        ),
+                    },
+                },
+            },
+        },
+    }
+
+
+def con_catalogo(
+    schemas: list[dict[str, Any]], catalogo: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    """Añade las herramientas atómicas de catálogo según capacidades del canal."""
+    if not catalogo:
+        return schemas
+    extras: list[dict[str, Any]] = [
+        schema_buscar_catalogo(catalogo),
+        schema_ver_producto_catalogo(catalogo),
+    ]
+    if catalogo.get("supportsImages"):
+        extras.append(schema_enviar_ficha_catalogo(catalogo))
+    if catalogo.get("supportsDocuments"):
+        extras.append(schema_enviar_catalogo_pdf(catalogo))
+    return schemas + extras
+
+
+# Cotizaciones Fase 2 — 2 herramientas atómicas (techo estricto < 20 tools):
+# `crear_cotizacion` (creación/reemplazo oficial) y `gestionar_cotizacion`
+# (`buscar` cotizaciones antiguas bajo demanda y `enviar_pdf` en canales con documentos).
+MAX_COTIZACIONES_POR_TURNO = 2
+MAX_COTIZACION_BUSQUEDAS_POR_TURNO = 3
+MAX_COTIZACION_PDFS_POR_TURNO = 2
+MAX_COTIZACION_ITEMS = 20
+MAX_COTIZACION_CANTIDAD = 100
+_COTIZACION_ESTADOS = frozenset(
+    {"all", "issued", "sent", "accepted", "rejected", "expired", "cancelled"}
+)
+
+
+def cotizaciones_del_contexto(context: Any) -> dict[str, Any] | None:
+    """Extrae y sanitiza `context.quotes` enviado por `/api/brains/context`.
+
+    Devuelve `None` si no está presente o no es válido: cero impacto en tenants
+    sin catálogo publicado o con `aiQuotesEnabled = false`.
+    """
+    raw = context.get("quotes") if isinstance(context, dict) else None
+    if not isinstance(raw, dict):
+        return None
+    currency = _una_linea(raw.get("currency"), 8).upper()
+    if not currency:
+        return None
+    raw_days = raw.get("defaultValidityDays")
+    validity_days = (
+        int(raw_days)
+        if isinstance(raw_days, int) and not isinstance(raw_days, bool) and 1 <= raw_days <= 365
+        else 15
+    )
+    supports_documents = raw.get("supportsDocuments") is True
+    raw_recent = raw.get("recent")
+    recent: list[dict[str, Any]] = []
+    if isinstance(raw_recent, list):
+        for q in raw_recent[:5]:
+            if not isinstance(q, dict):
+                continue
+            qid = _una_linea(q.get("id"), 64)
+            number = _una_linea(q.get("number"), 32)
+            eff_status = _una_linea(q.get("effectiveStatus") or q.get("status"), 24)
+            if not qid or not number or eff_status == "draft":
+                continue
+            pub_url = q.get("publicUrl")
+            clean_url = (
+                pub_url.strip()
+                if isinstance(pub_url, str)
+                and (pub_url.strip().startswith("http://") or pub_url.strip().startswith("https://"))
+                and not any(ch.isspace() for ch in pub_url.strip())
+                else None
+            )
+            items_clean: list[dict[str, Any]] = []
+            raw_items = q.get("items")
+            if isinstance(raw_items, list):
+                for it in raw_items[:10]:
+                    if not isinstance(it, dict):
+                        continue
+                    iname = _una_linea(it.get("name"), 120)
+                    iqty = it.get("quantity")
+                    if not iname or isinstance(iqty, bool) or not isinstance(iqty, int) or iqty < 1:
+                        continue
+                    items_clean.append(
+                        {
+                            "itemId": _una_linea(it.get("itemId"), 64) or None,
+                            "name": iname,
+                            "quantity": iqty,
+                            "lineTotalFormatted": _una_linea(it.get("lineTotalFormatted"), 40),
+                        }
+                    )
+            recent.append(
+                {
+                    "id": qid,
+                    "number": number,
+                    "status": _una_linea(q.get("status"), 24) or eff_status,
+                    "effectiveStatus": eff_status,
+                    "title": _una_linea(q.get("title"), 120) or None,
+                    "totalFormatted": _una_linea(q.get("totalFormatted"), 40),
+                    "validUntil": _una_linea(q.get("validUntil"), 32) or None,
+                    "publicUrl": clean_url,
+                    "respondedAt": _una_linea(q.get("respondedAt"), 40) or None,
+                    "clientResponseNote": _una_linea(q.get("clientResponseNote"), 200) or None,
+                    "items": items_clean,
+                }
+            )
+    raw_total = raw.get("totalCount")
+    total_count = (
+        int(raw_total)
+        if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= len(recent)
+        else len(recent)
+    )
+    return {
+        "currency": currency,
+        "defaultValidityDays": validity_days,
+        "supportsDocuments": supports_documents,
+        "totalCount": total_count,
+        "recent": recent,
+    }
+
+
+def schema_crear_cotizacion(cotizaciones: dict[str, Any]) -> dict[str, Any]:
+    currency = cotizaciones.get("currency", "COP")
+    days = cotizaciones.get("defaultValidityDays", 15)
+    return {
+        "type": "function",
+        "function": {
+            "name": "crear_cotizacion",
+            "description": (
+                f"Crea y emite una cotización oficial en {currency} (vigencia {days} días) "
+                "usando exclusivamente productos y servicios visibles con precio fijo del catálogo. "
+                "El CRM calcula todos los importes y genera el enlace privado de revisión/aceptación. "
+                "Úsala solo cuando el cliente pida formalmente una cotización (no para consultas simples de precio). "
+                "Si el cliente pide modificar una cotización vigente, pasa `reemplazar_quote_id`: "
+                "la versión anterior seguirá vigente hasta confirmarse la entrega de la nueva."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_COTIZACION_ITEMS,
+                        "description": "Productos o servicios oficiales del catálogo con sus cantidades.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "item_id": {
+                                    "type": "string",
+                                    "description": "ID exacto del catálogo (citm_...) obtenido de buscar_catalogo.",
+                                },
+                                "cantidad": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": MAX_COTIZACION_CANTIDAD,
+                                    "description": "Cantidad entera solicitada (1..100).",
+                                },
+                            },
+                            "required": ["item_id", "cantidad"],
+                        },
+                    },
+                    "titulo": {
+                        "type": "string",
+                        "description": "Asunto breve opcional (máx. 120 caracteres).",
+                    },
+                    "observaciones": {
+                        "type": "string",
+                        "description": "Notas informativas opcionales del pedido (nunca descuentos ni precios).",
+                    },
+                    "reemplazar_quote_id": {
+                        "type": "string",
+                        "description": (
+                            "Opcional: ID (qt_...) de una cotización vigente (issued/sent) "
+                            "que esta nueva versión sustituirá una vez confirmada su entrega."
+                        ),
+                    },
+                },
+                "required": ["items"],
+            },
+        },
+    }
+
+
+def schema_gestionar_cotizacion(cotizaciones: dict[str, Any]) -> dict[str, Any]:
+    supports_docs = cotizaciones.get("supportsDocuments") is True
+    acciones = ["buscar", "enviar_pdf"] if supports_docs else ["buscar"]
+    desc = (
+        "Consulta cotizaciones anteriores del cliente (accion='buscar', útil para cotizaciones "
+        "antiguas fuera de las últimas 5 o por número/estado) "
+        + (
+            "o genera y entrega el PDF de una cotización vigente por este canal "
+            "(accion='enviar_pdf', requiere quote_id). Confirma el PDF únicamente si devuelve ok=true."
+            if supports_docs
+            else "(en este canal no hay documentos PDF; comparte el enlace web oficial en tu respuesta)."
+        )
+    )
+    props: dict[str, Any] = {
+        "accion": {
+            "type": "string",
+            "enum": acciones,
+            "description": "Operación a ejecutar sobre cotizaciones existentes.",
+        },
+        "q": {
+            "type": "string",
+            "description": "Para accion='buscar': número (ej. COT-0001), asunto o producto.",
+        },
+        "estado": {
+            "type": "string",
+            "enum": sorted(_COTIZACION_ESTADOS),
+            "description": "Para accion='buscar': filtro opcional de estado.",
+        },
+        "limite": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 15,
+            "description": "Para accion='buscar': máximo de resultados (defecto 5).",
+        },
+    }
+    if supports_docs:
+        props["quote_id"] = {
+            "type": "string",
+            "description": "Para accion='enviar_pdf': ID (qt_...) de la cotización vigente.",
+        }
+        props["reenviar"] = {
+            "type": "boolean",
+            "description": "Para accion='enviar_pdf': true solo si el cliente pide explícitamente reenvío.",
+        }
+    return {
+        "type": "function",
+        "function": {
+            "name": "gestionar_cotizacion",
+            "description": desc,
+            "parameters": {
+                "type": "object",
+                "properties": props,
+                "required": ["accion"],
+            },
+        },
+    }
+
+
+def con_cotizaciones(
+    schemas: list[dict[str, Any]], cotizaciones: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    """Añade las 2 herramientas atómicas de cotizaciones (techo Nivel 2A < 20)."""
+    if not cotizaciones:
+        return schemas
+    return schemas + [
+        schema_crear_cotizacion(cotizaciones),
+        schema_gestionar_cotizacion(cotizaciones),
+    ]
+
+
 # vocerocrm-cloud 308 — Campos de ficha que define cada negocio. El CRM los
 # manda en `fichaFields` del contexto (`[{key, label, hint}]`, hasta 12) y Nea
 # los guarda con el `update_ficha` de siempre, con `key` como nombre del
@@ -817,7 +1274,7 @@ def _cobertura(query: dict[str, Any] | None) -> dict[str, Any]:
     """
     base = (
         "Ofrécele máximo 3, con su etiqueta tal cual (día incluido), los que "
-        "embonen con lo que pidió. Esta lista es un REPARTO, no toda la agenda: "
+        "mejor se ajusten a lo que pidió. Esta lista es un REPARTO, no toda la agenda: "
         "si pide un día u hora que no ves aquí, llama propose_slots con "
         "fecha=AAAA-MM-DD ANTES de contestarle. Nunca digas que un día u hora "
         "no tiene agenda sin haber consultado ese día."
@@ -895,8 +1352,21 @@ class ToolRuntime:
         documentos: list[dict[str, Any]] | None = None,
         respuestas: list[dict[str, Any]] | None = None,
         campos_ficha: list[dict[str, str]] | None = None,
+        catalogo: dict[str, Any] | None = None,
+        cotizaciones: dict[str, Any] | None = None,
     ) -> None:
         self._ctx = ctx
+        # Cotizaciones Fase 2 — seguimiento verificado por recurso (creación vs PDF)
+        self.cotizaciones: dict[str, Any] | None = cotizaciones
+        self.cotizaciones_creadas: list[str] = []
+        self.cotizaciones_enlaces_creados: list[tuple[str, str]] = []
+        self.cotizaciones_pdfs_enviados: list[str] = []
+        self._cotizaciones_busquedas = 0
+        # Catálogo Fase 2 — seguimiento independiente por recurso confirmado 2xx
+        # (fichas con imagen vs documentos PDF).
+        self.catalogo: dict[str, Any] | None = catalogo
+        self.catalogo_fichas_enviadas: list[str] = []
+        self.catalogo_pdfs_enviados: list[str] = []
         # vocerocrm-cloud 308 — los campos de ficha del negocio que suma
         # `update_ficha` en este turno (`fichaFields` del contexto). Guardarlos
         # es el `_update_ficha` de siempre: no cambia.
@@ -965,6 +1435,26 @@ class ToolRuntime:
                 return await self._enviar_documento(args)
             if name == "enviar_respuesta_rapida" and self.respuestas:
                 return await self._enviar_respuesta_rapida(args)
+            if name == "buscar_catalogo" and self.catalogo:
+                return await self._buscar_catalogo(args)
+            if name == "ver_producto_catalogo" and self.catalogo:
+                return await self._ver_producto_catalogo(args)
+            if (
+                name == "enviar_ficha_catalogo"
+                and self.catalogo
+                and self.catalogo.get("supportsImages")
+            ):
+                return await self._enviar_ficha_catalogo(args)
+            if (
+                name == "enviar_catalogo_pdf"
+                and self.catalogo
+                and self.catalogo.get("supportsDocuments")
+            ):
+                return await self._enviar_catalogo_pdf(args)
+            if name == "crear_cotizacion" and self.cotizaciones:
+                return await self._crear_cotizacion(args)
+            if name == "gestionar_cotizacion" and self.cotizaciones:
+                return await self._gestionar_cotizacion(args)
             logger.warning("tools: herramienta desconocida %r", name)
             return {"ok": False, "error": f"herramienta desconocida: {name}"}
         except CrmError as exc:
@@ -1444,13 +1934,29 @@ class ToolRuntime:
         if not data:
             return text
         label = data.get("label") or "el horario acordado"
-        parts = [f"Listo, tu cita quedó confirmada para {label}."]
-        if data.get("meeting_url"):
-            parts.append(f"Enlace de la reunión: {data['meeting_url']}")
-        elif data.get("link_pending"):
-            parts.append("El enlace de la videollamada te llegará por aquí en un momento.")
-        if data.get("reminder_consent"):
-            parts.append("También quedaron activados los recordatorios que autorizaste.")
+        usa_usted = (
+            getattr(self._tz, "key", None) == "America/Bogota"
+            or ("usted" in (self._profile.tone or "").lower())
+        )
+        if usa_usted:
+            parts = [f"Listo, su cita quedó confirmada para {label}."]
+            if data.get("meeting_url"):
+                parts.append(f"Enlace de la reunión: {data['meeting_url']}")
+            elif data.get("link_pending"):
+                parts.append("El enlace de la videollamada llegará por aquí en un momento.")
+            if data.get("reminder_consent"):
+                parts.append("También quedaron activados los recordatorios autorizados.")
+        else:
+            parts = [f"Listo, tu cita quedó confirmada para {label}."]
+            if data.get("meeting_url"):
+                parts.append(f"Enlace de la reunión: {data['meeting_url']}")
+            elif data.get("link_pending"):
+                parts.append("El enlace de la videollamada te llegará por aquí en un momento.")
+            if data.get("reminder_consent"):
+                parts.append("También quedaron activados los recordatorios que autorizaste.")
+        # Preserva enlaces oficiales de cotizaciones creadas en el mismo turno
+        for num, url in self.cotizaciones_enlaces_creados:
+            parts.append(f"Cotización {num}: {url}")
         return "\n\n".join(parts)
 
     async def _mover_en_vez_de_reservar(
@@ -1766,6 +2272,623 @@ class ToolRuntime:
             "nota": (
                 "ya le llegó; NO repitas su contenido (ni datos de pago); si hace "
                 "falta acompáñala con una línea corta"
+            ),
+        }
+
+    def _catalogo_total_envios(self) -> int:
+        return len(self.catalogo_fichas_enviadas) + len(self.catalogo_pdfs_enviados)
+
+    def _resolver_categorias_catalogo(
+        self, raw_cats: Any
+    ) -> tuple[list[str], list[str]]:
+        """Resuelve nombres o IDs contra `self.catalogo['categories']`."""
+        if raw_cats is None:
+            return [], []
+        if isinstance(raw_cats, str):
+            tokens = [p.strip() for p in raw_cats.split(",") if p.strip()]
+        elif isinstance(raw_cats, list):
+            tokens = [str(p).strip() for p in raw_cats if isinstance(p, str) and p.strip()]
+        else:
+            return [], []
+        if not tokens:
+            return [], []
+
+        cats = (self.catalogo or {}).get("categories") or []
+        has_uncat = bool((self.catalogo or {}).get("hasUncategorized"))
+        resolved: list[str] = []
+        unknown: list[str] = []
+        seen: set[str] = set()
+
+        for tok in tokens:
+            norm = _sin_acentos(tok).strip()
+            match: str | None = None
+            if norm in ("uncategorized", "sin categoria", "otros", "outros"):
+                if has_uncat:
+                    match = "uncategorized"
+            else:
+                by_id = next((c["id"] for c in cats if c["id"] == tok), None)
+                if by_id:
+                    match = by_id
+                else:
+                    by_name = next(
+                        (c["id"] for c in cats if _sin_acentos(c["name"]).strip() == norm),
+                        None,
+                    )
+                    if by_name:
+                        match = by_name
+            if match:
+                if match not in seen:
+                    seen.add(match)
+                    resolved.append(match)
+            else:
+                unknown.append(tok)
+        return resolved, unknown
+
+    async def _buscar_catalogo(self, args: dict[str, Any]) -> dict[str, Any]:
+        buscar = getattr(self._ctx.crm, "buscar_catalogo", None)
+        if buscar is None:
+            return {
+                "ok": False,
+                "error": "catalogo_no_disponible",
+                "detalle": "no se pudo consultar el catálogo en este momento",
+            }
+
+        cat_ids, unknown_cats = self._resolver_categorias_catalogo(args.get("categorias"))
+        if unknown_cats and not cat_ids:
+            validas = [c["name"] for c in (self.catalogo or {}).get("categories") or []]
+            if (self.catalogo or {}).get("hasUncategorized"):
+                validas.append("uncategorized")
+            return {
+                "ok": False,
+                "error": "categoria_desconocida",
+                "categorias_desconocidas": unknown_cats,
+                "categorias_validas": validas,
+                "detalle": (
+                    "usa solo categorías existentes en el catálogo o busca por palabra clave sin filtro de categoría"
+                ),
+            }
+
+        consulta = str(args.get("consulta") or "").strip()[:120] or None
+        tipo_raw = str(args.get("tipo") or "").strip().lower()
+        tipo = tipo_raw if tipo_raw in ("product", "service") else None
+
+        max_price_cents: int | None = None
+        precio_max = args.get("precio_max")
+        if precio_max is not None:
+            if (
+                not isinstance(precio_max, (int, float))
+                or isinstance(precio_max, bool)
+                or not math.isfinite(precio_max)
+                or precio_max < 0
+            ):
+                return {
+                    "ok": False,
+                    "error": "precio_invalido",
+                    "detalle": "precio_max debe ser un número finito mayor o igual a 0",
+                }
+            max_price_cents = min(round(float(precio_max) * 100), 2_147_483_647)
+
+        limit_raw = args.get("limite")
+        limit = (
+            max(1, min(int(limit_raw), 12))
+            if isinstance(limit_raw, int) and not isinstance(limit_raw, bool)
+            else 8
+        )
+
+        data = await buscar(
+            q=consulta,
+            category_ids=cat_ids or None,
+            kind=tipo,
+            max_price_cents=max_price_cents,
+            limit=limit,
+        )
+        items = data.get("items") if isinstance(data.get("items"), list) else []
+        total = int(data.get("total", len(items)))
+        out: dict[str, Any] = {
+            "ok": True,
+            "total": total,
+            "publicUrl": data.get("publicUrl") or (self.catalogo or {}).get("publicUrl"),
+            "filteredUrl": data.get("filteredUrl") or (self.catalogo or {}).get("publicUrl"),
+            "items": items,
+        }
+        if unknown_cats:
+            out["categorias_ignoradas"] = unknown_cats
+        if total == 0:
+            out["nota"] = (
+                "no hay coincidencias con esos filtros; no inventes productos ni precios. "
+                "Puedes ampliar la búsqueda o compartir publicUrl si ayuda."
+            )
+        else:
+            out["nota"] = (
+                "usa solo estos precios, nombres y enlaces oficiales (`url`, `filteredUrl`, `publicUrl`); "
+                "no inventes disponibilidad ni características que no aparezcan aquí."
+            )
+        return out
+
+    async def _ver_producto_catalogo(self, args: dict[str, Any]) -> dict[str, Any]:
+        item_id = str(args.get("item_id") or "").strip()
+        if not item_id:
+            return {
+                "ok": False,
+                "error": "falta_item_id",
+                "detalle": "pasa el item_id obtenido de buscar_catalogo",
+            }
+        ver = getattr(self._ctx.crm, "ver_producto_catalogo", None)
+        if ver is None:
+            return {"ok": False, "error": "catalogo_no_disponible"}
+        try:
+            data = await ver(item_id)
+        except CrmConflict as exc:
+            return {
+                "ok": False,
+                "error": exc.code or "item_not_found",
+                "detalle": "ese elemento no existe o no está disponible; no inventes sus datos",
+            }
+        item = data.get("item") if isinstance(data, dict) else None
+        if not isinstance(item, dict):
+            return {"ok": False, "error": "item_not_found"}
+        return {
+            "ok": True,
+            "item": item,
+            "nota": "responde solo con estos datos oficiales; si compartes enlace usa item.url tal cual",
+        }
+
+    async def _enviar_ficha_catalogo(self, args: dict[str, Any]) -> dict[str, Any]:
+        item_id = str(args.get("item_id") or "").strip()
+        if not item_id:
+            return {
+                "ok": False,
+                "error": "falta_item_id",
+                "detalle": "pasa el item_id obtenido de buscar_catalogo",
+            }
+        if item_id in self.catalogo_fichas_enviadas:
+            return {
+                "ok": True,
+                "nota": "esa ficha ya salió en este turno; no la repitas",
+            }
+        if self._catalogo_total_envios() >= MAX_CATALOGO_ENVIOS_POR_TURNO:
+            return {
+                "ok": False,
+                "error": "limite_de_envios",
+                "detalle": (
+                    "ya alcanzaste el límite de envíos de catálogo en este turno; "
+                    "no digas que enviaste otra ficha, comparte el enlace web en tu texto"
+                ),
+            }
+        compartir = getattr(self._ctx.crm, "compartir_catalogo", None)
+        if compartir is None:
+            return {
+                "ok": False,
+                "error": "sin_imagenes",
+                "detalle": "no se pueden enviar imágenes por aquí; comparte los datos y enlace web",
+            }
+        try:
+            res = await compartir(
+                self._crm_conv_id,
+                kind="item",
+                item_id=item_id,
+                reenviar=args.get("reenviar") is True,
+            )
+        except CrmConflict as exc:
+            if exc.code == "item_without_image":
+                item_info = exc.payload.get("item") if isinstance(exc.payload, dict) else {}
+                item_info = item_info if isinstance(item_info, dict) else {}
+                return {
+                    "ok": False,
+                    "error": "sin_imagen",
+                    "url": item_info.get("url"),
+                    "name": item_info.get("name"),
+                    "priceFormatted": item_info.get("priceFormatted"),
+                    "nota": (
+                        "ese producto no tiene foto; comparte sus datos y el enlace web "
+                        "en tu mensaje sin decir que mandaste una foto"
+                    ),
+                }
+            if exc.code == "ya_enviado":
+                return {
+                    "ok": False,
+                    "error": "ya_enviado",
+                    "detalle": (
+                        "esa ficha ya salió hace poco: no la repitas; dile que ya la "
+                        "tiene arriba en el chat. Solo si pide reenvío, vuelve a llamar con reenviar=true"
+                    ),
+                }
+            logger.warning("enviar_ficha_catalogo %s: rechazado (%s)", item_id, exc.code)
+            return {
+                "ok": False,
+                "error": exc.code or "no_enviado",
+                "detalle": (
+                    "no salió la ficha con imagen: NO digas que la enviaste; "
+                    "comparte los datos y el enlace web en tu texto"
+                ),
+            }
+        except CrmError as exc:
+            logger.warning("enviar_ficha_catalogo %s: error CRM: %s", item_id, exc)
+            return {
+                "ok": False,
+                "error": "no_enviado",
+                "detalle": (
+                    "no salió la ficha con imagen: NO digas que la enviaste; "
+                    "comparte los datos y el enlace web en tu texto"
+                ),
+            }
+
+        self.catalogo_fichas_enviadas.append(item_id)
+        return {
+            "ok": True,
+            "enviado": res.get("label") or item_id,
+            "url": res.get("url"),
+            "nota": "la ficha con imagen ya salió; acompáñala con una frase breve y natural",
+        }
+
+    async def _enviar_catalogo_pdf(self, args: dict[str, Any]) -> dict[str, Any]:
+        cat_ids, unknown_cats = self._resolver_categorias_catalogo(args.get("categorias"))
+        if unknown_cats:
+            validas = [c["name"] for c in (self.catalogo or {}).get("categories") or []]
+            if (self.catalogo or {}).get("hasUncategorized"):
+                validas.append("uncategorized")
+            return {
+                "ok": False,
+                "error": "categoria_desconocida",
+                "categorias_desconocidas": unknown_cats,
+                "categorias_validas": validas,
+                "detalle": (
+                    "no se generó el PDF porque hay categorías desconocidas; usa solo "
+                    "categorías válidas o llama sin categorías para el catálogo completo"
+                ),
+            }
+
+        target_key = ",".join(sorted(cat_ids)) if cat_ids else "all"
+        if target_key in self.catalogo_pdfs_enviados:
+            return {
+                "ok": True,
+                "nota": "ese catálogo PDF ya salió en este turno; no lo repitas",
+            }
+        if self._catalogo_total_envios() >= MAX_CATALOGO_ENVIOS_POR_TURNO:
+            return {
+                "ok": False,
+                "error": "limite_de_envios",
+                "detalle": (
+                    "ya alcanzaste el límite de envíos de catálogo en este turno; "
+                    "no digas que enviaste otro PDF, comparte el enlace web en tu texto"
+                ),
+            }
+        compartir = getattr(self._ctx.crm, "compartir_catalogo", None)
+        if compartir is None:
+            return {
+                "ok": False,
+                "error": "sin_documentos",
+                "detalle": "no se pueden enviar PDFs por aquí; comparte el enlace web del catálogo",
+            }
+        try:
+            res = await compartir(
+                self._crm_conv_id,
+                kind="pdf",
+                category_ids=cat_ids or None,
+                reenviar=args.get("reenviar") is True,
+            )
+        except CrmConflict as exc:
+            if exc.code == "ya_enviado":
+                return {
+                    "ok": False,
+                    "error": "ya_enviado",
+                    "detalle": (
+                        "ese catálogo PDF ya salió hace poco: no lo repitas; dile que ya lo "
+                        "tiene arriba en el chat. Solo si pide reenvío, vuelve a llamar con reenviar=true"
+                    ),
+                }
+            logger.warning("enviar_catalogo_pdf %s: rechazado (%s)", target_key, exc.code)
+            return {
+                "ok": False,
+                "error": exc.code or "no_enviado",
+                "detalle": (
+                    "no salió el catálogo PDF: NO digas que lo enviaste; "
+                    "ofrece el enlace web del catálogo en tu respuesta"
+                ),
+            }
+        except CrmError as exc:
+            logger.warning("enviar_catalogo_pdf %s: error CRM: %s", target_key, exc)
+            return {
+                "ok": False,
+                "error": "no_enviado",
+                "detalle": (
+                    "no salió el catálogo PDF: NO digas que lo enviaste; "
+                    "ofrece el enlace web del catálogo en tu respuesta"
+                ),
+            }
+
+        self.catalogo_pdfs_enviados.append(target_key)
+        return {
+            "ok": True,
+            "enviado": res.get("label") or "Catálogo PDF",
+            "filename": res.get("filename"),
+            "itemCount": res.get("itemCount"),
+            "nota": "el catálogo PDF ya salió; preséntalo en una frase breve y natural",
+        }
+
+    async def _crear_cotizacion(self, args: dict[str, Any]) -> dict[str, Any]:
+        if len(self.cotizaciones_creadas) >= MAX_COTIZACIONES_POR_TURNO:
+            return {
+                "ok": False,
+                "error": "limite_de_cotizaciones",
+                "detalle": (
+                    "ya alcanzaste el límite de cotizaciones en este turno; "
+                    "no crees otra ni digas que generaste una adicional"
+                ),
+            }
+        raw_items = args.get("items")
+        if not isinstance(raw_items, list) or not raw_items or len(raw_items) > MAX_COTIZACION_ITEMS:
+            return {
+                "ok": False,
+                "error": "items_invalidos",
+                "detalle": f"envía entre 1 y {MAX_COTIZACION_ITEMS} ítems del catálogo con item_id y cantidad entera",
+            }
+        parsed_items: list[dict[str, Any]] = []
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                return {"ok": False, "error": "items_invalidos", "detalle": "cada ítem debe ser un objeto"}
+            item_id = _una_linea(entry.get("item_id"), 64)
+            qty = entry.get("cantidad")
+            if (
+                not item_id
+                or not isinstance(qty, int)
+                or isinstance(qty, bool)
+                or qty < 1
+                or qty > MAX_COTIZACION_CANTIDAD
+            ):
+                return {
+                    "ok": False,
+                    "error": "items_invalidos",
+                    "detalle": (
+                        f"cada ítem requiere item_id del catálogo y cantidad entera entre 1 y {MAX_COTIZACION_CANTIDAD}"
+                    ),
+                }
+            parsed_items.append({"itemId": item_id, "quantity": qty})
+
+        titulo = _una_linea(args.get("titulo"), 120) or None
+        observaciones = _una_linea(args.get("observaciones"), 400) or None
+        reemplazar_id = _una_linea(args.get("reemplazar_quote_id"), 64) or None
+
+        crear = getattr(self._ctx.crm, "crear_cotizacion", None)
+        if crear is None:
+            return {
+                "ok": False,
+                "error": "no_disponible",
+                "detalle": "la creación de cotizaciones no está disponible en este entorno",
+            }
+
+        try:
+            res = await crear(
+                self._crm_conv_id,
+                items=parsed_items,
+                titulo=titulo,
+                observaciones=observaciones,
+                reemplazar_quote_id=reemplazar_id,
+            )
+        except CrmConflict as exc:
+            if exc.code == "item_without_price":
+                item_name = str(exc.payload.get("itemName") or "ese producto o servicio")
+                return {
+                    "ok": False,
+                    "error": "precio_no_definido",
+                    "item_name": item_name,
+                    "detalle": (
+                        f"«{item_name}» no tiene precio fijo definido. NO inventes monto ni digas que "
+                        "generaste cotización; explica amablemente y ofrece escalar con un asesor (handoff)."
+                    ),
+                }
+            if exc.code == "quote_already_responded":
+                return {
+                    "ok": False,
+                    "error": "cotizacion_ya_respondida",
+                    "detalle": (
+                        "la cotización previa ya fue aceptada o rechazada y no puede reemplazarse. "
+                        "Informa su estado actual y pregunta si desea una cotización nueva aparte o ayuda de un asesor."
+                    ),
+                }
+            logger.warning("crear_cotizacion: rechazado (%s)", exc.code)
+            return {
+                "ok": False,
+                "error": exc.code or "no_creada",
+                "detalle": (
+                    "no se pudo crear la cotización: NO afirmes que quedó emitida ni inventes número o total"
+                ),
+            }
+        except CrmError as exc:
+            logger.warning("crear_cotizacion: error CRM: %s", exc)
+            return {
+                "ok": False,
+                "error": "no_creada",
+                "detalle": (
+                    "no se pudo crear la cotización por error temporal: NO afirmes que quedó emitida"
+                ),
+            }
+
+        quote_data = res.get("quote") if isinstance(res, dict) else None
+        if not isinstance(quote_data, dict) or not quote_data.get("id"):
+            return {
+                "ok": False,
+                "error": "respuesta_invalida",
+                "detalle": "el CRM no devolvió una cotización válida; no confirmes creación",
+            }
+
+        qid = str(quote_data["id"])
+        qnum = str(quote_data.get("number") or qid)
+        qurl = str(quote_data.get("publicUrl") or "")
+        if qid not in self.cotizaciones_creadas:
+            self.cotizaciones_creadas.append(qid)
+        if qurl and (qnum, qurl) not in self.cotizaciones_enlaces_creados:
+            self.cotizaciones_enlaces_creados.append((qnum, qurl))
+
+        supports_docs = bool(self.cotizaciones and self.cotizaciones.get("supportsDocuments"))
+        return {
+            "ok": True,
+            "deduplicated": bool(res.get("deduplicated")),
+            "quote": {
+                "id": qid,
+                "number": qnum,
+                "status": quote_data.get("status"),
+                "totalFormatted": quote_data.get("totalFormatted"),
+                "validUntil": quote_data.get("validUntil"),
+                "publicUrl": qurl or None,
+                "items": quote_data.get("items") or [],
+            },
+            "reemplazo_pendiente_de_entrega": res.get("pendingReplaceQuoteNumber"),
+            "siguiente_paso": (
+                "si el cliente pidió la cotización o PDF, llama ahora a gestionar_cotizacion "
+                "con accion='enviar_pdf' y quote_id='" + qid + "' antes de responder; "
+                "luego comparte el número, total exacto, vigencia y publicUrl"
+                if supports_docs
+                else "este canal no admite PDF; comparte en tu respuesta el número, total exacto, vigencia y publicUrl"
+            ),
+        }
+
+    async def _gestionar_cotizacion(self, args: dict[str, Any]) -> dict[str, Any]:
+        accion = _una_linea(args.get("accion"), 24).lower()
+        if accion == "buscar":
+            return await self._buscar_cotizaciones(args)
+        if accion == "enviar_pdf":
+            return await self._enviar_cotizacion_pdf(args)
+        return {
+            "ok": False,
+            "error": "accion_invalida",
+            "detalle": "usa accion='buscar' o accion='enviar_pdf'",
+        }
+
+    async def _buscar_cotizaciones(self, args: dict[str, Any]) -> dict[str, Any]:
+        if self._cotizaciones_busquedas >= MAX_COTIZACION_BUSQUEDAS_POR_TURNO:
+            return {
+                "ok": False,
+                "error": "limite_de_busquedas",
+                "detalle": "ya consultaste cotizaciones varias veces en este turno; responde con los resultados obtenidos",
+            }
+        listar = getattr(self._ctx.crm, "listar_cotizaciones", None)
+        if listar is None:
+            return {"ok": False, "error": "no_disponible", "detalle": "consulta de cotizaciones no disponible"}
+
+        q = _una_linea(args.get("q"), 80) or None
+        raw_estado = _una_linea(args.get("estado"), 24).lower() or "all"
+        estado = raw_estado if raw_estado in _COTIZACION_ESTADOS else "all"
+        raw_lim = args.get("limite")
+        limite = (
+            max(1, min(15, int(raw_lim)))
+            if isinstance(raw_lim, int) and not isinstance(raw_lim, bool)
+            else 5
+        )
+        self._cotizaciones_busquedas += 1
+        try:
+            res = await listar(self._crm_conv_id, q=q, status=estado, limit=limite)
+        except (CrmConflict, CrmError) as exc:
+            logger.warning("buscar_cotizaciones: error CRM: %s", exc)
+            return {
+                "ok": False,
+                "error": "crm_error",
+                "detalle": "no se pudo consultar el historial de cotizaciones",
+            }
+        cotizaciones = res.get("quotes") if isinstance(res, dict) else []
+        return {
+            "ok": True,
+            "total": len(cotizaciones) if isinstance(cotizaciones, list) else 0,
+            "cotizaciones": cotizaciones if isinstance(cotizaciones, list) else [],
+        }
+
+    async def _enviar_cotizacion_pdf(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not (self.cotizaciones and self.cotizaciones.get("supportsDocuments")):
+            return {
+                "ok": False,
+                "error": "sin_documentos",
+                "detalle": "este canal no permite enviar documentos PDF; comparte el enlace web oficial en tu texto",
+            }
+        quote_id = _una_linea(args.get("quote_id"), 64)
+        if not quote_id:
+            return {
+                "ok": False,
+                "error": "quote_id_requerido",
+                "detalle": "indica el quote_id (qt_...) exacto de la cotización",
+            }
+        if quote_id in self.cotizaciones_pdfs_enviados:
+            return {
+                "ok": True,
+                "nota": "ese PDF de cotización ya salió en este turno; no lo repitas",
+            }
+        if len(self.cotizaciones_pdfs_enviados) >= MAX_COTIZACION_PDFS_POR_TURNO:
+            return {
+                "ok": False,
+                "error": "limite_de_envios",
+                "detalle": "ya alcanzaste el límite de PDFs de cotización en este turno; comparte el enlace web",
+            }
+        enviar = getattr(self._ctx.crm, "enviar_cotizacion_pdf", None)
+        if enviar is None:
+            return {
+                "ok": False,
+                "error": "sin_documentos",
+                "detalle": "no se pueden enviar PDFs por aquí; comparte el enlace web oficial",
+            }
+        try:
+            res = await enviar(
+                self._crm_conv_id,
+                quote_id=quote_id,
+                reenviar=args.get("reenviar") is True,
+            )
+        except CrmConflict as exc:
+            if exc.code == "ya_enviado":
+                return {
+                    "ok": False,
+                    "error": "ya_enviado",
+                    "detalle": (
+                        "esa cotización en PDF ya salió hace poco: no la dupliques; dile que ya "
+                        "la tiene arriba en el chat y solo usa reenviar=true si pide reenvío explícito"
+                    ),
+                }
+            if exc.code == "delivery_uncertain":
+                return {
+                    "ok": False,
+                    "error": "delivery_uncertain",
+                    "detalle": (
+                        "el envío anterior del PDF tuvo resultado incierto; NO digas que salió el PDF "
+                        "ni reenvíes automáticamente. Comparte el enlace web oficial y pregunta si desea reenvío del PDF"
+                    ),
+                }
+            if exc.code in ("quote_expired", "quote_cancelled", "quote_already_responded"):
+                return {
+                    "ok": False,
+                    "error": exc.code,
+                    "detalle": (
+                        f"no se pudo enviar el PDF porque la cotización está en estado {exc.code}; "
+                        "NO digas que salió el PDF; informa el estado y ofrece generar una nueva vigente si corresponde"
+                    ),
+                }
+            logger.warning("enviar_cotizacion_pdf %s: rechazado (%s)", quote_id, exc.code)
+            return {
+                "ok": False,
+                "error": exc.code or "no_enviado",
+                "detalle": (
+                    "no salió el PDF de la cotización: NO digas que lo enviaste; "
+                    "comparte el enlace web oficial en tu respuesta"
+                ),
+            }
+        except CrmError as exc:
+            logger.warning("enviar_cotizacion_pdf %s: error CRM: %s", quote_id, exc)
+            return {
+                "ok": False,
+                "error": "no_enviado",
+                "detalle": (
+                    "no salió el PDF de la cotización: NO digas que lo enviaste; "
+                    "comparte el enlace web oficial en tu respuesta"
+                ),
+            }
+
+        self.cotizaciones_pdfs_enviados.append(quote_id)
+        return {
+            "ok": True,
+            "deduplicated": bool(res.get("deduplicated")),
+            "quoteId": quote_id,
+            "number": res.get("number"),
+            "publicUrl": res.get("publicUrl"),
+            "status": "sent",
+            "nota": (
+                "el PDF de la cotización ya salió; resume el número, total, vigencia y comparte "
+                "publicUrl para que pueda revisarla o aceptarla en línea"
             ),
         }
 

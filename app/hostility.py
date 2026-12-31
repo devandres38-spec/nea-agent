@@ -27,6 +27,8 @@ HOSTILE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"\bchafas?\b|\bbasura\b|\bporquer[ií]a\b|\bmierdas?\b|\bculer[oa]s?\b",
         r"p[ií]nches?\s+\w+",
         r"puro humo|pura mentira|puros? cuentos?|es una farsa",
+        r"\bhijueputas?\b|\bhptas?\b|\bhp\b|\bmalparid[oa]s?\b|\bgonorreas?\b|\bpirob[oa]s?\b|\bcarechimbas?\b|\bcarevergas?\b",
+        r"\bladr[oó]n(?:es|as?)?\b|\btumbador(?:es|as?)?\b",
     )
 )
 

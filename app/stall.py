@@ -37,8 +37,10 @@ import re
 # una palabra con puntuación detrás, y un "ok 👍" pasaba por contenido — tras
 # el cierre, eso reabría la conversación para contestarle a un acuse.
 _PALABRAS_RELLENO = (
-    r"ok(?:ay|ey|a|i)?|va|vale|sale|ah|ajá|aja|mmm?|hmm?|eh|este|ya|bueno|pues|"
-    r"gracias|grax|muchas|mil|igualmente|saludos|bye|adi[oó]s|"
+    r"ok(?:ay|ey|a|i)?|va|vale|sale|dale|list[oa]|h[aá]gale|de una|breve|ch[eé]vere|"
+    r"s[uú]per|perfecto|genial|claro|con gusto|bendiciones|"
+    r"ah|ajá|aja|mmm?|hmm?|eh|este|ya|bueno|pues|"
+    r"gracias|grax|muchas|mil|igualmente|saludos|bye|chao|adi[oó]s|"
     r"(?:ja|je|ji|ha){2,}|lol|:v"
 )
 # Emojis: símbolos (☺ ✌ ❤ ✅), pictogramas y caras (👍 👌 🙏 😂 🫡), con su

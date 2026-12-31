@@ -155,6 +155,9 @@ async def test_no_repite_palabra_por_palabra_un_mensaje_ya_enviado(ctx, client, 
     assert textos == [saludo, "Entendido: solo vendes propiedades. Esta campaña no encaja contigo."]
     correccion = ctx.llm.calls[-1]["messages"][-1]
     assert correccion["role"] == "system" and "palabra por palabra" in correccion["content"]
+    # El reintento no debe dejar un turno `assistant` antes del `system` (Gemini HTTP 400).
+    no_sistema = [m for m in ctx.llm.calls[-1]["messages"] if m["role"] != "system"]
+    assert no_sistema[-1]["role"] in ("user", "tool")
 
 
 async def test_una_nota_interna_no_le_llega_al_lead(ctx, client, respx_mock):

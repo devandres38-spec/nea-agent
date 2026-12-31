@@ -99,7 +99,7 @@ INSTRUCCION_LEER_IMAGEN = (
     "Un cliente mandó esta imagen por WhatsApp a un negocio. Contesta en"
     " español con exactamente dos líneas:\n"
     "Texto: todo el texto que se lea en la imagen, literal y completo"
-    " (precios, montos, fechas, nombres, números, direcciones, folios),"
+    " (precios, montos, fechas, nombres, números, direcciones, comprobantes, referencias o folios),"
     " separando renglones con ' / '. Si no hay texto, escribe (ninguno).\n"
     "Muestra: en una o dos frases, qué se ve.\n"
     "No le contestes al cliente, no opines y no inventes lo que no se lea."
